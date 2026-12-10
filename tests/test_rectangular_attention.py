@@ -198,3 +198,110 @@ def test_arm6_kv_bank_add_route_and_hotswap_delete():
     assert len(bank) == 4
     routed_after = bank.route_from_student_state((z[3] @ u_s.T), top_k=5)
     assert all(c.card_id != "c_3" for c, _ in routed_after)
+
+
+def test_real_gemma3_generate_cache_and_native_prefix_rope():
+    """End-to-end test on a real tiny HuggingFace Gemma3ForCausalLM (transformers v4/v5)."""
+    from transformers import Gemma3ForCausalLM, Gemma3TextConfig
+
+    from plato_kblam.kv_bank import extract_card_native_kv_blocks
+
+    torch.manual_seed(0)
+    cfg = Gemma3TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=16,
+        sliding_window=32,
+        layer_types=["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+    )
+    model = Gemma3ForCausalLM(cfg).eval()
+    prompt_ids = torch.tensor([[2, 10, 11, 12, 13]], dtype=torch.long)  # 2 = <bos>
+    attn_mask = torch.ones_like(prompt_ids)
+
+    with torch.no_grad():
+        base_gen = model.generate(
+            input_ids=prompt_ids,
+            attention_mask=attn_mask,
+            max_new_tokens=6,
+            do_sample=False,
+            pad_token_id=0,
+            eos_token_id=1,
+        )
+
+    kb_cfg = PlatoKBLaMConfig(
+        injection_mode="plato_kv_bank",
+        kb_layer_indices=[0, 1, 2, 3],
+        sep_query_head=False,
+        kb_scale_factor=None,
+    )
+    wrappers = attach_rectangular_attention(model, kb_cfg, freeze_base=True)
+
+    # 1. Bit-exact equivalence during model.generate(use_cache=True) when KB is inactive
+    with torch.no_grad(), active_kb_context(wrappers, None):
+        inactive_gen = model.generate(
+            input_ids=prompt_ids,
+            attention_mask=attn_mask,
+            max_new_tokens=6,
+            do_sample=False,
+            pad_token_id=0,
+            eos_token_id=1,
+        )
+    assert torch.equal(base_gen, inactive_gen)
+
+    # 2. Extract pre-RoPE, <bos>-free native KV blocks from a synthetic card
+    from transformers import BatchEncoding
+
+    class MockTok:
+        bos_token_id = 2
+
+        def __call__(self, text, return_tensors="pt", add_special_tokens=True):
+            return BatchEncoding({"input_ids": torch.tensor([[2, 20, 21, 22, 23, 24]], dtype=torch.long)})
+
+    kvs = extract_card_native_kv_blocks(
+        model, MockTok(), "card", target_layers=[0, 1, 2, 3], apply_local_rope=False, drop_bos=True
+    )
+    assert kvs[0][0].shape == (1, 5, 16)  # <bos> dropped cleanly (6 - 1 = 5)
+
+    # 3. Build native prefix-RoPE ActiveKBContext and verify:
+    #    (a) <bos> token 0 has exact 0.0 attention to KB (pristine attention sink)
+    #    (b) prompt tokens 1..4 attend to KB across both sliding & full layers
+    #    (c) model.generate(use_cache=True) updates HF cache properly on every decode step
+    rng = np.random.default_rng(0)
+    pmap = fit_procrustes(rng.standard_normal((20, 8)), rng.standard_normal((20, 8)), pca_dim=4)
+    bank = PlatoRoutedKVBank(pmap, target_layers=[0, 1, 2, 3], kb_scale_factor=None)
+    card = MedicalCard("c0", "B1_fda", "D", "D", "g", "2026-01-01", "k", "v", "card")
+    bank.add_card(card, rng.standard_normal((1, 8)), kvs)
+
+    kb_ctx = bank.build_active_kb_context(["c0"], student_model=model)
+    assert kb_ctx is not None
+    assert kb_ctx.use_native_rope is True
+    assert kb_ctx.mask_bos_from_kb is True
+    assert kb_ctx.kb_scale_factor is None
+    kb_ctx.capture_kb_attn = True
+
+    with torch.no_grad(), active_kb_context(wrappers, kb_ctx):
+        out = model(input_ids=prompt_ids, attention_mask=attn_mask, use_cache=True)
+        assert torch.isfinite(out.logits).all()
+        # Check HF cache actually received the 5 prompt tokens (not dropped!)
+        cache_obj = out.past_key_values
+        assert cache_obj.get_seq_length() == prompt_ids.shape[1]
+        # Token 0 (<bos>) must have exact 0.0 attention to KB; tokens 1..4 must attend cleanly
+        for l_idx in (0, 3):
+            kb_w = kb_ctx.captured_kb_attn[l_idx]  # (1, 4, 5, 5)
+            assert kb_w[:, :, 0, :].abs().max().item() < 1e-6
+            assert kb_w[:, :, 1:, :].sum(dim=-1).min().item() > 0.05
+
+        kb_ctx.capture_kb_attn = False
+        kb_gen = model.generate(
+            input_ids=prompt_ids,
+            attention_mask=attn_mask,
+            max_new_tokens=6,
+            do_sample=False,
+            pad_token_id=0,
+            eos_token_id=1,
+        )
+        assert kb_gen.shape[1] >= prompt_ids.shape[1] + 1

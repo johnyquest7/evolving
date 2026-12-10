@@ -45,6 +45,7 @@ from plato_kblam.rectangular_attention import (
     RectangularAttentionWrapper,
     _apply_rotary_pos_emb,
     active_kb_context,
+    compute_prefix_rope,
 )
 
 
@@ -53,7 +54,7 @@ class IndexedKVCard:
     card: MedicalCard
     # Normalized 256-d Platonic keys in recipient PCA space: shape (n_views, k)
     platonic_keys: np.ndarray
-    # Per-layer lossless KV tensors stored in bf16 on CPU: dict[layer_idx] = (K, V)
+    # Per-layer lossless pre-RoPE, <bos>-free KV tensors stored in bf16 on CPU: dict[layer_idx] = (K, V)
     # Each tensor shape: (num_kv_heads, card_seq_len, head_dim)
     layer_kvs: dict[int, tuple[torch.Tensor, torch.Tensor]]
 
@@ -65,17 +66,26 @@ def extract_card_native_kv_blocks(
     card_text: str,
     target_layers: Sequence[int],
     *,
-    apply_local_rope: bool = True,
+    apply_local_rope: bool = False,
+    drop_bos: bool = True,
 ) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
     """Run frozen student ONCE offline over a single atomic card to capture lossless `(K, V)` blocks.
 
-    Captures exact post-`k_norm` (and optionally local RoPE) `(K, V)` at every layer in
-    `target_layers` directly from the layer's attention input hidden states.
+    Captures exact post-`k_norm` (and pre-RoPE by default so online prefix RoPE aligns causally
+    with any prompt length) `(K, V)` at every layer in `target_layers`. Drops the leading `<bos>`
+    token after forward propagation so concatenated multi-card prefixes never inject duplicate
+    `<bos>` attention sinks.
     """
     device = next(student_model.parameters()).device
     enc = student_tokenizer(card_text, return_tensors="pt", add_special_tokens=True).to(device)
     input_ids = enc["input_ids"]
     seq_len = input_ids.shape[1]
+    bos_id = getattr(student_tokenizer, "bos_token_id", None)
+    start_tok = (
+        1
+        if (drop_bos and seq_len > 1 and bos_id is not None and int(input_ids[0, 0].item()) == bos_id)
+        else 0
+    )
 
     layers = get_text_layers(student_model)
     target_set = set(target_layers)
@@ -98,10 +108,12 @@ def extract_card_native_kv_blocks(
                 k = raw.k_norm(k)
             if apply_local_rope and pos_emb is not None:
                 cos, sin = pos_emb
-                # Apply RoPE to K using dummy Q of same shape
                 _, k = _apply_rotary_pos_emb(k, k, cos.to(k.dtype), sin.to(k.dtype))
-            # Store compactly in bf16 on CPU -> (num_kv_heads, seq_len, head_dim)
-            captured[l_idx] = (k[0].to(torch.bfloat16).cpu(), v[0].to(torch.bfloat16).cpu())
+            # Store compactly in bf16 on CPU -> (num_kv_heads, card_tokens_without_bos, head_dim)
+            captured[l_idx] = (
+                k[0, :, start_tok:, :].to(torch.bfloat16).cpu(),
+                v[0, :, start_tok:, :].to(torch.bfloat16).cpu(),
+            )
 
         return _pre_hook
 
@@ -122,7 +134,7 @@ def extract_card_native_kv_blocks(
 
 
 class PlatoRoutedKVBank:
-    """In-memory / serializable evolving medical KV-Bank routed via 256-dim Platonic Keys."""
+    """In-memory / serializable evolving medical KV-Bank routed via Platonic Keys or Hybrid Router."""
 
     def __init__(
         self,
@@ -130,7 +142,7 @@ class PlatoRoutedKVBank:
         target_layers: Sequence[int],
         *,
         student_key_layer: int = 8,
-        kb_scale_factor: Optional[float] = 10.0,
+        kb_scale_factor: Optional[float] = None,
         min_routing_cosine: float = 0.22,
         refiner: Optional[ContrastiveProcrustesRefiner] = None,
     ) -> None:
@@ -147,6 +159,12 @@ class PlatoRoutedKVBank:
 
     def __len__(self) -> int:
         return len(self._entries)
+
+    def has_card(self, card_id: str) -> bool:
+        return card_id in self._entries
+
+    def active_cards(self) -> list[MedicalCard]:
+        return [e.card for e in self._entries.values()]
 
     def _rebuild_index(self) -> None:
         if not self._entries:
@@ -201,7 +219,7 @@ class PlatoRoutedKVBank:
         student_layer_state: np.ndarray,
         top_k: int = 5,
     ) -> list[tuple[MedicalCard, float]]:
-        """Route a student Layer-8 hidden state against the 256-dim Platonic Key Bank in O(M)."""
+        """Route a student hidden state against the 256-dim Platonic Key Bank in O(M)."""
         if self._key_matrix is None or len(self._entries) == 0:
             return []
 
@@ -234,20 +252,58 @@ class PlatoRoutedKVBank:
     def build_active_kb_context(
         self,
         selected_card_ids: Sequence[str],
+        *,
+        student_model: Optional[nn.Module] = None,
     ) -> Optional[ActiveKBContext]:
-        """Concatenate precomputed lossless KV blocks of the selected top-K cards per layer."""
+        """Concatenate precomputed lossless KV blocks of selected top-K cards & apply causal prefix RoPE."""
         valid_ids = [cid for cid in selected_card_ids if cid in self._entries]
         if not valid_ids:
             return None
+
+        device = next(student_model.parameters()).device if student_model is not None else torch.device("cpu")
+        dtype = next(student_model.parameters()).dtype if student_model is not None else torch.bfloat16
+
+        # Precompute prefix RoPE once per (layer_type, kb_len) instead of per decode step
+        cfg = (
+            getattr(getattr(student_model, "config", None), "text_config", getattr(student_model, "config", None))
+            if student_model is not None
+            else None
+        )
+        layer_types = getattr(cfg, "layer_types", None)
+        rope_cache: dict[tuple[Optional[str], int], Optional[tuple[torch.Tensor, torch.Tensor]]] = {}
+
         merged: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        use_native_rope = False
         for l_idx in self.target_layers:
             ks = [self._entries[cid].layer_kvs[l_idx][0] for cid in valid_ids]
             vs = [self._entries[cid].layer_kvs[l_idx][1] for cid in valid_ids]
-            merged[l_idx] = (torch.cat(ks, dim=1), torch.cat(vs, dim=1))
+            k_cat = torch.cat(ks, dim=1)  # (H_kv, kb_len, D)
+            v_cat = torch.cat(vs, dim=1)  # (H_kv, kb_len, D)
+            kb_len = k_cat.shape[1]
+
+            if student_model is not None:
+                lt = layer_types[l_idx] if (layer_types is not None and l_idx < len(layer_types)) else None
+                cache_key = (lt, kb_len)
+                if cache_key not in rope_cache:
+                    rope_cache[cache_key] = compute_prefix_rope(
+                        student_model, l_idx, kb_len, device=device, dtype=dtype
+                    )
+                rope = rope_cache[cache_key]
+                if rope is not None:
+                    cos, sin = rope
+                    k_dev = k_cat.unsqueeze(0).to(device=device, dtype=dtype)
+                    _, k_rot = _apply_rotary_pos_emb(k_dev, k_dev, cos.to(dtype), sin.to(dtype))
+                    k_cat = k_rot.squeeze(0)
+                    v_cat = v_cat.to(device=device, dtype=dtype)
+                    use_native_rope = True
+            merged[l_idx] = (k_cat, v_cat)
+
         return ActiveKBContext(
             layer_kvs=merged,
             kb_scale_factor=self.kb_scale_factor,
             dynamic_sparsify=False,
+            use_native_rope=use_native_rope,
+            mask_bos_from_kb=use_native_rope,
         )
 
     @torch.no_grad()
@@ -262,30 +318,36 @@ class PlatoRoutedKVBank:
         max_new_tokens: int = 128,
         use_refusal_gate: bool = True,
         query_pooling: str = "mean",
+        routed_override: Optional[list[tuple[MedicalCard, float]]] = None,
     ) -> dict:
-        """End-to-end Arm 6 inference: Layer-8 Platonic routing -> Lossless Rectangular KV generation."""
+        """End-to-end Arm 6 inference: Routing -> Lossless Rectangular KV-Bank generation."""
         device = next(student_model.parameters()).device
 
-        # Stage A: Fast Layer-8 hidden state extraction on raw question tokens (matches Stage 1 distribution!)
-        q_enc = student_tokenizer(question, return_tensors="pt", add_special_tokens=True).to(device)
-        store: dict[int, torch.Tensor] = {}
-        with active_kb_context(wrappers, None):
-            with capture_layers_context(student_model, [self.student_key_layer], store, detach=True):
-                student_model(input_ids=q_enc["input_ids"], attention_mask=q_enc["attention_mask"], use_cache=False)
+        if routed_override is not None:
+            routed = [(c, sc) for c, sc in routed_override if c.card_id in self._entries][:top_k]
+        else:
+            # Stage A: Fast Layer-8/20 hidden state extraction on raw question tokens (matches Stage 1!)
+            q_enc = student_tokenizer(question, return_tensors="pt", add_special_tokens=True).to(device)
+            store: dict[int, torch.Tensor] = {}
+            with active_kb_context(wrappers, None):
+                with capture_layers_context(student_model, [self.student_key_layer], store, detach=True):
+                    student_model(
+                        input_ids=q_enc["input_ids"], attention_mask=q_enc["attention_mask"], use_cache=False
+                    )
 
-        h_l8 = store[self.student_key_layer][0].float()  # (T, d_S)
-        bos_id = getattr(student_tokenizer, "bos_token_id", None)
-        start_tok = (
-            1
-            if (h_l8.shape[0] > 1 and bos_id is not None and int(q_enc["input_ids"][0, 0].item()) == bos_id)
-            else 0
-        )
-        q_state = h_l8[start_tok:].mean(dim=0).cpu().numpy() if query_pooling == "mean" else h_l8[-1].cpu().numpy()
+            h_l = store[self.student_key_layer][0].float()  # (T, d_S)
+            bos_id = getattr(student_tokenizer, "bos_token_id", None)
+            start_tok = (
+                1
+                if (h_l.shape[0] > 1 and bos_id is not None and int(q_enc["input_ids"][0, 0].item()) == bos_id)
+                else 0
+            )
+            q_state = h_l[start_tok:].mean(dim=0).cpu().numpy() if query_pooling == "mean" else h_l[-1].cpu().numpy()
+            routed = self.route_from_student_state(q_state, top_k=top_k)
 
-        routed = self.route_from_student_state(q_state, top_k=top_k)
         top_score = routed[0][1] if routed else -1.0
 
-        # Out-of-KB refusal gate: if max Platonic cosine is below threshold, refuse cleanly!
+        # Out-of-KB refusal gate: if max routing score is below threshold, refuse cleanly!
         if use_refusal_gate and top_score < self.min_routing_cosine:
             return {
                 "answer": "I do not have verified information about this medication in my knowledge base.",
@@ -295,13 +357,14 @@ class PlatoRoutedKVBank:
             }
 
         selected_ids = [c.card_id for c, _ in routed]
-        kb_ctx = self.build_active_kb_context(selected_ids)
+        kb_ctx = self.build_active_kb_context(selected_ids, student_model=student_model)
 
         # Stage B: Lossless Rectangular Attention generation using chat template + proper turn-end EOS
         prompt = (
-            "You are a clinical pharmacology assistant. Answer concisely and preserve exact dosages, "
-            "frequencies, and drug names from your clinical memory. Only if the drug is absent "
-            "from memory, reply exactly: 'I do not have verified information about this medication in my knowledge base.'\n\n"
+            "You are a clinical pharmacology assistant. Answer the question concisely using ONLY "
+            "the verified medical updates in your memory. Preserve exact drug names, dosages, and schedules. "
+            "Only if the asked medication or answer is completely absent from memory, "
+            "reply exactly: 'I do not have verified information about this medication in my knowledge base.'\n\n"
             f"Question: {question}"
         )
         enc = encode_chat_prompt(student_tokenizer, prompt, device=device)
