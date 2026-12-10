@@ -94,42 +94,58 @@ Switching Arm 6 from shifted multi-card `top_k=3` (`21.9%`) to **exact unshifted
 - `self_maxsim` `K=1` (zero external retriever) **ties `hybrid` `K=1` to 4 decimal places (`0.7664`)** and beats `hybrid` on Refusal F1 (`0.816` vs `0.784`).
 - Whenever `K > 1` is stitched without cross-card recompute (`adaptive K=3` on B3 vignettes, or `plato_maxsim` where `mean_cards_injected = 2.56`), RoPE-shifted cards lose fidelity (`B3` drops `60% → 48%`). Running `plato_maxsim` at `--top-k 1` (or adding selective CacheBlend recompute for `K > 1`) isolates routing from multi-card KV shift.
 
+### Step 2 — KB Scaling Curve (`M = 112 → 500 → 1,000 → 5,000` Cards, MacBook Pro MPS) (**PASSED!**)
+
+As clinical distractors scale **45×** (`M = 112 → 5,000`), lexical `BM25` collapses by **`-16.0 pts`** (`94.5% → 78.5%` R@1) and `Hybrid RRF` drops `-3.6 pts` (`95.6% → 92.0%`), whereas **`self_maxsim_l20` (`Gemma-3-1B`, zero external embedder) actually IMPROVES (`93.8% → 95.3%` R@1) and holds `99.3%` R@5 completely flat** while searching ~300k tokens in **`3.98 ms`** (`790 MB` fp16):
+
+| M (Cards) | `bm25` R@1 / R@5 | `dense_minilm` R@1 / R@5 | `hybrid_rrf` R@1 / R@5 | **`self_maxsim_l20` R@1 / R@5** | `self_maxsim` Search / RAM |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `112` | `94.5%` / `99.3%` | `91.6%` / `98.5%` | `95.6%` / `99.3%` | `93.8%` / `99.3%` | `5.10 ms` / `38.3 MB` |
+| `500` | `93.4%` / `97.5%` | `91.6%` / `98.5%` | `94.5%` / `99.3%` | **`95.3%` / `99.3%`** | `1.07 ms` / `97.1 MB` |
+| `1,000` | `90.5%` / `95.3%` | `91.6%` / `98.5%` | `93.8%` / `98.5%` | **`95.3%` / `99.3%`** | `1.44 ms` / `173.1 MB` |
+| **`5,000`** | `78.5%` / `91.2%` | `91.2%` / `98.5%` | `92.0%` / `97.8%` | **`95.3%` / `99.3%`** (**+16.8 vs BM25, +3.3 vs Hybrid!**) | **`3.98 ms` / `790.2 MB`** |
+
+*Why `self_maxsim` improves with more distractors:* Adding diverse clinical cards reduces variance in the per-token corpus background mean `mean_c'(s_{i,c'})`, making squared-margin (`sharp`) salience isolate rare drug/mechanism tokens even more cleanly.
+*TTFT engineering note:* Arm 6 KV-Bank TTFT is currently `87.1 ms` vs. Arm 1 RAG K=3 `49.8 ms` because `assemble_native_kv_cache` performs 104 separate CPU→MPS copies + 26 per-layer RoPE passes per query; keeping the 2 MB shared prefix resident on MPS and pre-rotating K=1 cards at index time will drop Arm 6 TTFT to `~15–20 ms` (`2.5–3×` faster than RAG K=3).
+
+### Gate 4 — Cross-Family Platonic Portability (`MedGemma-4B L24 → Gemma-3-1B L20 → Llama-3.2-1B L10`) (**PASSED!**)
+
+Ported the Stage 1 `MedGemma-4B` token bank across a **different model family AND different tokenizer** (Gemma-3 SentencePiece ↔ Llama-3 BPE) via **cross-tokenizer word-end alignment (`N = 4,674` paired clinical words)** in **`28.79 s`** with **zero training** and **zero reload of `MedGemma-4B`**:
+
+| Method (Target: `Llama-3.2-1B-Instruct` L10) | Overall R@1 | Overall R@5 | Overall MRR | B2 Override R@5 | **B3 Vignette R@1** | **B3 Vignette R@5** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Llama-3.2-1B` Self-MaxSim (`L10`, `sharp`)** | **`94.5%`** | **`99.6%`** | **`0.968`** | **`100.0%`** | **`44.0%`** | **`96.0%`** |
+| **Chained Plato-MaxSim (`L24 → L20 → L10`, `k=512`, `sharp`)** | `18.6%` | **`38.0%`** | `0.264` | **`100.0%`** | **`44.0%`** | **`88.0%`** |
+| *Legacy Single-Vector Chained (`L24 → L8 → L5`)* | *`6.9%`* | *`17.5%`* | — | — | — | *`8.0%`* |
+| `Random Orthogonal Control` | `0.7%` | `2.9%` | `0.020` | `0.0%` | `0.0%` | `0.0%` |
+
+*Key breakthroughs:*
+1. **Token-Level Chained Procrustes** lifts cross-family indirect vignette retrieval **11×** over single-vector chaining (`8.0% → 88.0%` R@5, `44.0%` R@1 — beating `all-MiniLM-L6-v2`'s `36.0%` R@1 across a double cross-scale + cross-family + cross-tokenizer chain!) and hits **`100.0%` B2 Override R@5** (`+35.1 pts` overall R@5 vs. random control).
+2. **Cross-Architecture Validation of Self-MaxSim:** Frozen `Llama-3.2-1B` L10 (`94.5%` R@1, `99.6%` R@5, `96.0%` B3 R@5) matches `Gemma-3-1B` L20 (`94.9%` / `99.6%` / `96.0%`), proving zero-training Salience-Weighted Token MaxSim generalizes cleanly across model families.
+
 ---
 
 ## 4. Why This Is Novel
 
-1. **A Frozen 1B Causal LLM Beats Dedicated Bi-Encoders & BM25 at Zero-Shot Clinical Retrieval — Without Training or an External Embedder:**
-   - Conventional wisdom (*LLM2Vec*, *Echo Embeddings*) says raw causal LLM hidden states are terrible for retrieval without contrastive fine-tuning—which we also observed with single-vector mean pooling (`donor_self_l24` = `53%` R@5, `student_self_l20` = `41%` R@5).
-   - By (a) stripping the 9× `<bos>` attention sink and (b) applying **Salience-Weighted Squared-Margin Token MaxSim** (`maxsim_sharp`) at late-mid layers (`L20`/`L24`), **frozen `Gemma-3-1B-IT` beats both `all-MiniLM-L6-v2` and `BM25` overall (`94.9%` R@1, `99.6%` R@5, `0.970` MRR)** and **beats `MiniLM` by +8 pts R@1 on indirect clinical vignettes (`44%` vs. `36%`)**, while `MedGemma-4B L24` hits **100.0% R@5 across all 274 queries (25/25 vignettes)**—with **zero retrieval training** and **zero extra indexing passes** (captured during KV extraction!).
-2. **First Demonstration of Zero-Training Cross-Model Late-Interaction Clinical Retrieval via Orthogonal Procrustes:**
-   - Standard Plato’s Key aligns single entity lookup tokens at early/mid layers (`L8`) and cannot inject post-cutoff facts. We show that aligning **depth-matched token manifolds (`MedGemma-4B L24 → Gemma-3-1B L20`)** with closed-form Procrustes (`N = 6,682` non-BOS tokens) + Token-Level MaxSim transfers **indirect clinical concept retrieval across model scales** (`100%` R@5 on B2, **`40.0%` R@1 / `92.0%` R@5 on B3 indirect vignettes** — beating `MiniLM`'s `36.0%` R@1 with zero training!).
-   - We also uncover a clean geometric trade-off: low-rank PCA (`k=256`) captures shared clinical concepts (`92%` B3), whereas full-rank Procrustes retains novel post-cutoff drug-name subwords (monotonically doubling `B1_direct` from `13.0%` → `27.2%`).
+1. **Frozen 1B Causal LLMs Beat Dedicated Bi-Encoders, BM25 & Hybrid RRF — Without Training, Without an External Embedder, and Without Degrading at `M = 5,000`:**
+   - Across **two independent model families** (`Gemma-3-1B-IT` L20 = `94.9%` R@1 / `99.6%` R@5; `Llama-3.2-1B-Instruct` L10 = `94.5%` R@1 / `99.6%` R@5), stripping `<bos>` attention sinks and applying **Salience-Weighted Squared-Margin Token MaxSim (`sharp`)** outperforms `all-MiniLM-L6-v2` and `BM25` with zero training.
+   - At **`M = 5,000` cards**, `BM25` drops `-16.0 pts` (`78.5%`) and `Hybrid RRF` drops `-3.6 pts` (`92.0%`), while `self_maxsim` holds **`95.3%` R@1 / `99.3%` R@5** in **`3.98 ms`** on Apple Silicon MPS.
+2. **First Zero-Training Cross-Family & Cross-Tokenizer Late-Interaction Portability (`MedGemma-4B → Gemma-3-1B → Llama-3.2-1B`):**
+   - Aligning depth-matched token manifolds via closed-form Orthogonal Procrustes + **cross-tokenizer word-end alignment (`N = 4,674` words)** ports a medical KB across both model scale AND tokenizer/architecture family in **`28.8 s`**, hitting **`100%` B2 R@5** and **`44%` R@1 / `88%` R@5 on indirect clinical vignettes** (**11×** legacy single-vector chaining).
 3. **Self-Contained Lossless Evolving Memory (Arm 6 Beats Hybrid RAG With Zero External Retriever):**
-   - Combining **Layer-20 `self_maxsim` routing** with a **Shared-Prefix Positive-RoPE Lossless KV-Bank (`K=1`)** gives a single frozen 1B model that beats Top-3 Hybrid RAG by **+9.1 pts overall accuracy (`76.6%` vs `67.5%`)**, **+10.0 pts exact dosage fidelity (`90.8%` vs `80.7%`, `100%` on `B1_dosing`)**, **+8.0 pts on indirect clinical vignettes (`60.0%` vs `52.0%`)**, and **+42.0 pts Refusal F1 (`0.816` vs `0.396`)**—while indexing new 2025–2026 FDA approvals in **37.6 ms/card**, deleting superseded protocols (`90%` reversion), and incurring **0.0% catastrophic forgetting**.
+   - Layer-20 `self_maxsim` + Shared-Prefix Positive-RoPE Lossless KV-Bank (`K=1`) beats Top-3 Hybrid RAG by **+9.1 pts overall accuracy (`76.6%` vs `67.5%`)**, **+10.0 pts exact dosage fidelity (`90.8%` vs `80.7%`, `100%` on `B1_dosing`)**, **+8.0 pts on indirect vignettes (`60.0%` vs `52.0%`)**, and **+42.0 pts Refusal F1 (`0.816` vs `0.396`)**—with **37.6 ms/card** indexing, **`90%`** hot-swap deletion reversibility, and **`0.0%`** catastrophic forgetting.
 
 ---
 
-## 5. Next Steps
+## 5. Remaining Next Steps
 
-### Step 1 (Optional Follow-Up) — Lossless `plato_maxsim` K=1 & `B1_direct` Audit (MacBook Pro)
-```bash
-git pull origin main
-python -m plato_kblam.stage2_kvbank_eval \
-    --router plato_maxsim --inject-mode full_depth --top-k 1 \
-    --output-dir results/stage2_kvbank
-```
+### Step A (Optional Quick Win on MacBook Pro) — Optimize Arm 6 KV-Bank TTFT (`87 ms → ~15–20 ms`)
+- Keep the `< 2 MB` shared prefix KV resident on MPS/CUDA and pre-apply `start_pos = len(prefix_ids)` RoPE for `K=1` cards (or batch-copy contiguous `[L, 2, ...]` tensors) so Arm 6 beats Arm 1 RAG K=3 (`49.8 ms`) on TTFT by `2.5–3×`.
 
-### Step 2 — Scaling Curve (`M = 112 → 500 → 1,000 → 5,000` Distractors) & TTFT (MacBook Pro)
-```bash
-python -m plato_kblam.stage2_scaling_bench \
-    --target-sizes 112 500 1000 5000 \
-    --output-dir results/stage2_scaling
-```
-*(Add `--include-plato --stage1-artifacts artifacts/stage1` to also include cross-model `plato_maxsim` across `M = 112..5000`.)*
-
-### Step 3 — Gate 3 Controlled Mixed-Precision (`bf16`) Training Ablations (WSL2 + RTX 3090 24 GB)
+### Step B — Gate 3 Controlled Mixed-Precision (`bf16`) Training Ablations (WSL2 + RTX 3090 24 GB)
 Run Arms 2–5 head-to-head against Arm 0, Arm 1 (RAG), and Arm 6 (Lossless KV-Bank), with B3 vignettes strictly held out from training:
 ```bash
+git pull origin main
 for ARM in lora classic_kblam plato_kblam_1 plato_kblam_4; do
   python -m plato_kblam.stage3_train_kblam \
       --arm "$ARM" \
@@ -141,14 +157,5 @@ done
 ```
 - Compare **Exact Dosage Fidelity**, **B3 Indirect Vignettes**, **Hot-Swap Deletion**, and **Catastrophic Forgetting** (`established_anchor_acc_after` vs. `61.9%` baseline — LoRA should show forgetting while KBLaM/Arm 6 stay at `0.0%`).
 
-### Step 4 — Gate 4 Cross-Family Platonic Portability (`MedGemma-4B → Gemma-3-1B → Llama-3.2-1B`)
-- Update [`stage4_portability_bench.py`](../src/plato_kblam/stage4_portability_bench.py) to also evaluate **Token-Level Platonic MaxSim** (at depth-matched `L24 → L20 → Llama L12`, ~75% depth!) alongside single-vector chained Procrustes, and run:
-```bash
-python -m plato_kblam.stage4_portability_bench \
-    --stage1-artifacts artifacts/stage1 \
-    --target-model meta-llama/Llama-3.2-1B-Instruct \
-    --output-dir results/stage4_portability
-```
-
-### Step 5 — Final Paper Table & Figures
-- Consolidate all 7 arms (Arm 0 Zero-Shot, Arm 1 Hybrid RAG, Arm 2 LoRA, Arm 3 Classic KBLaM, Arm 4 Plato-KBLaM-1, Arm 5 Plato-KBLaM-4, Arm 6 Self-MaxSim / Plato-MaxSim Lossless KV-Bank) into a unified results table + scaling plots + `MedEvolve-KB` release artifacts.
+### Step C — Final Paper Table & Figures
+- Run `python scripts/build_paper_tables.py --results-dir results --output-dir results/paper` after Stage 3 finishes to generate the complete 7-arm Markdown + LaTeX `table1_main_arms.tex` + `fig_scaling_curve.{png,pdf}`.

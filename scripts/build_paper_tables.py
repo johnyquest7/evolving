@@ -139,8 +139,11 @@ def collect_main_arm_rows(results_dir: Path) -> tuple[list[dict[str, Any]], Opti
             data = _load_json(p)
             if data is None or "metrics" not in data:
                 continue
-            router = data.get("router", "unknown")
-            top_k = data.get("top_k", "?")
+            # Skip legacy pre-79e4eef debug summaries that lack router/top_k metadata
+            if "router" not in data or "top_k" not in data:
+                continue
+            router = data["router"]
+            top_k = data["top_k"]
             adap = data.get("adaptive_ratio", 0.0)
             n_dist = data.get("num_distractors", 0)
             cfg_parts = [f"K={top_k}"]
