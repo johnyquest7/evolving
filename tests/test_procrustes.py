@@ -99,3 +99,13 @@ def test_control_map_and_contrastive_refiner_identity_init():
     assert torch.isfinite(loss_m2o) and loss_m2o.item() > 0.0
     loss_m2o.backward()
     assert refiner.delta.weight.grad is not None
+
+    # Low-rank refiner: exact identity at init, gradient flow into both factors, round-trip load
+    lr_ref = ContrastiveProcrustesRefiner(dim=32, rank=8)
+    assert torch.allclose(lr_ref(inp), expected, atol=1e-6)
+    lr_loss = lr_ref.info_nce_loss(inp, unique_keys, target_labels=labels)
+    lr_loss.backward()
+    assert lr_ref.up.weight.grad is not None and lr_ref.down.weight.grad is not None
+    reloaded = ContrastiveProcrustesRefiner.from_state_dict(lr_ref.state_dict())
+    assert reloaded.rank == 8 and reloaded.dim == 32
+    assert torch.allclose(reloaded(inp), lr_ref(inp), atol=1e-6)

@@ -68,10 +68,10 @@ def run_stage2_kvbank(
     refiner = None
     refiner_path = art_dir / "contrastive_refiner.pt"
     if use_refiner and refiner_path.exists():
-        refiner = ContrastiveProcrustesRefiner(dim=pmap.pca_dim or pca_dim)
-        refiner.load_state_dict(torch.load(refiner_path, map_location="cpu", weights_only=True))
+        sd = torch.load(refiner_path, map_location="cpu", weights_only=True)
+        refiner = ContrastiveProcrustesRefiner.from_state_dict(sd)
         refiner.eval()
-        print("[Gate 2] Loaded ContrastiveProcrustesRefiner.")
+        print(f"[Gate 2] Loaded ContrastiveProcrustesRefiner (dim={refiner.dim}, rank={refiner.rank}).")
 
     bench = build_medevolve_benchmark(fda_json, seed=42)
     cards = bench["cards"]

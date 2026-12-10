@@ -274,7 +274,13 @@ class PlatoRoutedKVBank:
                 student_model(input_ids=q_enc["input_ids"], attention_mask=q_enc["attention_mask"], use_cache=False)
 
         h_l8 = store[self.student_key_layer][0].float()  # (T, d_S)
-        q_state = h_l8.mean(dim=0).cpu().numpy() if query_pooling == "mean" else h_l8[-1].cpu().numpy()
+        bos_id = getattr(student_tokenizer, "bos_token_id", None)
+        start_tok = (
+            1
+            if (h_l8.shape[0] > 1 and bos_id is not None and int(q_enc["input_ids"][0, 0].item()) == bos_id)
+            else 0
+        )
+        q_state = h_l8[start_tok:].mean(dim=0).cpu().numpy() if query_pooling == "mean" else h_l8[-1].cpu().numpy()
 
         routed = self.route_from_student_state(q_state, top_k=top_k)
         top_score = routed[0][1] if routed else -1.0

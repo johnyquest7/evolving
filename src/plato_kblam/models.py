@@ -71,8 +71,12 @@ def load_model_and_tokenizer(
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
 
+    import transformers as _tf
+
+    tf_major = int(str(getattr(_tf, "__version__", "4")).split(".")[0])
+    dtype_key = "dtype" if tf_major >= 5 else "torch_dtype"
     kwargs: dict = {
-        "torch_dtype": prof.model_dtype,
+        dtype_key: prof.model_dtype,
         "token": token,
     }
     if attn_implementation is not None:
@@ -269,10 +273,16 @@ def extract_hidden_states(
     subjects: Optional[Sequence[str]] = None,
     batch_size: int = 8,
     return_next_logits: bool = False,
+    exclude_bos: bool = True,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Extract (N, d_model) float32 CPU hidden states at `layer_idx` using chosen pooling mode."""
+    """Extract (N, d_model) float32 CPU hidden states at `layer_idx` using chosen pooling mode.
+
+    When `pooling == "mean"` and `exclude_bos=True` (default), masks out leading `<bos>` tokens
+    so Gemma-3 / MedGemma massive-activation attention sinks do not dominate the mean vector.
+    """
     device = next(model.parameters()).device
     pad_id = tokenizer.pad_token_id
+    bos_id = getattr(tokenizer, "bos_token_id", None)
     n = len(prompts)
 
     all_ids: list[list[int]] = []
@@ -294,15 +304,21 @@ def extract_hidden_states(
         b_pos = subj_pos[start : start + batch_size]
         max_len = max(len(x) for x in b_ids)
 
-        padded, mask, shifted_pos = [], [], []
+        padded, mask, pool_mask, shifted_pos = [], [], [], []
         for ids, pos in zip(b_ids, b_pos):
             pad_len = max_len - len(ids)
             padded.append([pad_id] * pad_len + ids)
-            mask.append([0] * pad_len + [1] * len(ids))
+            m_row = [0] * pad_len + [1] * len(ids)
+            mask.append(m_row)
+            pm_row = list(m_row)
+            if exclude_bos and len(ids) > 1 and bos_id is not None and ids[0] == bos_id:
+                pm_row[pad_len] = 0
+            pool_mask.append(pm_row)
             shifted_pos.append(pad_len + pos)
 
         input_t = torch.tensor(padded, dtype=torch.long, device=device)
         mask_t = torch.tensor(mask, dtype=torch.long, device=device)
+        pool_mask_t = torch.tensor(pool_mask, dtype=torch.long, device=device)
 
         store: dict[int, torch.Tensor] = {}
         with capture_layers_context(model, [layer_idx], store, detach=True, to_cpu=False):
@@ -310,7 +326,7 @@ def extract_hidden_states(
 
         h = store[layer_idx].float()  # (B, T, d)
         if pooling == "mean":
-            m_f = mask_t.unsqueeze(-1).float()
+            m_f = pool_mask_t.unsqueeze(-1).float()
             pooled = (h * m_f).sum(dim=1) / m_f.sum(dim=1).clamp_min(1.0)
         elif pooling == "subject_last":
             idx_b = torch.arange(len(b_ids), device=device)
@@ -326,3 +342,96 @@ def extract_hidden_states(
     states_cat = torch.cat(states_out, dim=0)
     logits_cat = torch.cat(logits_out, dim=0) if return_next_logits else None
     return states_cat, logits_cat
+
+
+@torch.no_grad()
+def extract_multi_layer_states(
+    model: nn.Module,
+    tokenizer,
+    prompts: Sequence[str],
+    layer_indices: Sequence[int],
+    *,
+    batch_size: int = 8,
+    exclude_bos: bool = True,
+    return_token_states: bool = False,
+) -> dict:
+    """Single-pass extraction of `<bos>`-free mean states, last-token states, and optional token states.
+
+    Capturing multiple layers + both pooling modes in one forward pass costs zero extra compute and
+    provides token-norm telemetry to diagnose attention-sink outliers (e.g., Gemma-3 Layer 24).
+    """
+    device = next(model.parameters()).device
+    pad_id = tokenizer.pad_token_id
+    bos_id = getattr(tokenizer, "bos_token_id", None)
+    layers_list = sorted(set(int(i) for i in layer_indices))
+
+    all_ids = [tokenizer.encode(p, add_special_tokens=True) for p in prompts]
+    mean_acc: dict[int, list[torch.Tensor]] = {l: [] for l in layers_list}
+    last_acc: dict[int, list[torch.Tensor]] = {l: [] for l in layers_list}
+    tok_acc: dict[int, list[torch.Tensor]] = {l: [] for l in layers_list}
+    bos_norms: dict[int, list[float]] = {l: [] for l in layers_list}
+    non_bos_norms: dict[int, list[torch.Tensor]] = {l: [] for l in layers_list}
+    token_counts: list[int] = []
+
+    for start in range(0, len(all_ids), batch_size):
+        b_ids = all_ids[start : start + batch_size]
+        max_len = max(len(x) for x in b_ids)
+
+        padded, mask, pool_mask, bos_positions = [], [], [], []
+        for ids in b_ids:
+            pad_len = max_len - len(ids)
+            padded.append([pad_id] * pad_len + ids)
+            m_row = [0] * pad_len + [1] * len(ids)
+            mask.append(m_row)
+            pm_row = list(m_row)
+            has_bos = exclude_bos and len(ids) > 1 and bos_id is not None and ids[0] == bos_id
+            if has_bos:
+                pm_row[pad_len] = 0
+                bos_positions.append(pad_len)
+            else:
+                bos_positions.append(-1)
+            pool_mask.append(pm_row)
+            token_counts.append(sum(pm_row))
+
+        input_t = torch.tensor(padded, dtype=torch.long, device=device)
+        mask_t = torch.tensor(mask, dtype=torch.long, device=device)
+        pool_mask_t = torch.tensor(pool_mask, dtype=torch.long, device=device)
+
+        store: dict[int, torch.Tensor] = {}
+        with capture_layers_context(model, layers_list, store, detach=True, to_cpu=False):
+            model(input_ids=input_t, attention_mask=mask_t, use_cache=False)
+
+        pm_bool = pool_mask_t.bool()
+        m_f = pool_mask_t.unsqueeze(-1).float()
+        denom = m_f.sum(dim=1).clamp_min(1.0)
+
+        for l in layers_list:
+            h = store[l].float()  # (B, T, d)
+            mean_acc[l].append(((h * m_f).sum(dim=1) / denom).cpu())
+            last_acc[l].append(h[:, -1, :].cpu())
+
+            norms = h.norm(dim=-1)  # (B, T)
+            for row_i, bp in enumerate(bos_positions):
+                if bp >= 0:
+                    bos_norms[l].append(float(norms[row_i, bp].item()))
+            non_bos_norms[l].append(norms[pm_bool].cpu())
+            if return_token_states:
+                tok_acc[l].append(h[pm_bool].cpu())
+
+    norm_stats: dict[int, dict[str, float | None]] = {}
+    for l in layers_list:
+        nb = torch.cat(non_bos_norms[l], dim=0) if non_bos_norms[l] else torch.zeros(1)
+        bos_med = float(torch.tensor(bos_norms[l]).median().item()) if bos_norms[l] else None
+        norm_stats[l] = {
+            "bos_norm_median": round(bos_med, 2) if bos_med is not None else None,
+            "non_bos_norm_median": round(float(nb.median().item()), 2),
+            "non_bos_norm_p99": round(float(torch.quantile(nb, 0.99).item()), 2),
+        }
+
+    return {
+        "mean": {l: torch.cat(mean_acc[l], dim=0) for l in layers_list},
+        "last": {l: torch.cat(last_acc[l], dim=0) for l in layers_list},
+        "tokens": {l: torch.cat(tok_acc[l], dim=0) for l in layers_list} if return_token_states else None,
+        "token_counts": token_counts,
+        "norm_stats": norm_stats,
+    }

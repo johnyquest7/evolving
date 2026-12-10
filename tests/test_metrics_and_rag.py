@@ -134,3 +134,57 @@ def test_chat_prompt_encoding_no_double_bos_and_stop_tokens():
     stop_ids = get_stop_token_ids(None, tok)
     assert isinstance(stop_ids, list) and 1 in stop_ids and 106 in stop_ids
     assert get_primary_turn_end_token_id(None, tok) == 106
+
+
+def test_bos_sink_excluded_from_mean_pooling_and_calibration_corpus():
+    import torch
+    import torch.nn as nn
+    from plato_kblam.medical_anchors import (
+        build_anchor_probes,
+        build_calibration_corpus,
+        split_anchors_by_subject,
+    )
+    from plato_kblam.models import extract_multi_layer_states
+
+    # Verify calibration corpus has rich established texts with zero 2025-2026 FDA leakage
+    cal, _ = split_anchors_by_subject(build_anchor_probes(), cal_fraction=0.70, seed=42)
+    corpus = build_calibration_corpus(cal)
+    assert len(corpus) >= 300
+    joined = " ".join(corpus).lower()
+    for post_cutoff_drug in ("journavx", "suzetrigine", "exdensur", "brinsupri", "foundayo"):
+        assert post_cutoff_drug not in joined
+
+    # Verify massive-norm <bos> token (norm ~100,000) is excluded from mean pooling
+    class MockSinkLayer(nn.Module):
+        def forward(self, x):
+            return x
+
+    class MockSinkModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = nn.Embedding(20, 8)
+            with torch.no_grad():
+                self.emb.weight.fill_(1.0)
+                self.emb.weight[2].fill_(50000.0)  # <bos> = id 2 has huge attention-sink norm!
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([MockSinkLayer()])
+
+        def forward(self, input_ids, attention_mask=None, use_cache=False):
+            h = self.emb(input_ids)
+            h = self.model.layers[0](h)
+            return type("Out", (), {"logits": h})()
+
+    class MockTok:
+        pad_token_id = 0
+        bos_token_id = 2
+
+        def encode(self, text, add_special_tokens=True):
+            return [2, 5, 6, 7]
+
+    m = MockSinkModel()
+    res = extract_multi_layer_states(m, MockTok(), ["hello world"], [0], exclude_bos=True, return_token_states=True)
+    # Mean excluding <bos> must be exact [1.0, ..., 1.0], NOT polluted by 50,000!
+    assert torch.allclose(res["mean"][0], torch.ones(1, 8), atol=1e-4)
+    assert res["tokens"][0].shape == (3, 8)
+    assert res["norm_stats"][0]["bos_norm_median"] > 100000.0
+    assert res["norm_stats"][0]["non_bos_norm_median"] < 5.0

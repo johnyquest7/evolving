@@ -326,20 +326,50 @@ if nn is not None:
     class ContrastiveProcrustesRefiner(nn.Module):
         """Optional lightweight residual refinement over a frozen closed-form Procrustes map.
 
-        Initialized to exact identity (delta = 0), so at step 0 it reproduces closed-form
-        Plato's Key identically. Can be trained in <2 min with InfoNCE on (student_L8_query,
-        donor_L24_fact_key) pairs to sharpen indirect clinical vignette matching.
+        Initialized to exact identity (residual = 0), so at step 0 it reproduces closed-form
+        Plato's Key identically. Supports low-rank bottleneck (`rank=16`) to prevent overfitting
+        when calibrated on small drug sets (<200 drugs).
         """
 
-        def __init__(self, dim: int, init_temperature: float = 0.07) -> None:
+        def __init__(
+            self,
+            dim: int,
+            init_temperature: float = 0.07,
+            rank: Optional[int] = None,
+        ) -> None:
             super().__init__()
             self.dim = dim
-            self.delta = nn.Linear(dim, dim, bias=False)
-            nn.init.zeros_(self.delta.weight)
+            self.rank = rank
+            if rank is not None and 0 < rank < dim:
+                self.down = nn.Linear(dim, rank, bias=False)
+                self.up = nn.Linear(rank, dim, bias=False)
+                nn.init.normal_(self.down.weight, mean=0.0, std=0.02)
+                nn.init.zeros_(self.up.weight)
+                self.delta = None
+            else:
+                self.delta = nn.Linear(dim, dim, bias=False)
+                nn.init.zeros_(self.delta.weight)
+                self.down = None
+                self.up = None
             self.log_temp = nn.Parameter(torch.tensor(float(np.log(1.0 / init_temperature))))
 
+        @classmethod
+        def from_state_dict(cls, state_dict: dict[str, torch.Tensor]) -> "ContrastiveProcrustesRefiner":
+            if "down.weight" in state_dict and "up.weight" in state_dict:
+                rank, dim = state_dict["down.weight"].shape
+                mod = cls(dim=int(dim), rank=int(rank))
+            else:
+                dim = int(state_dict["delta.weight"].shape[0])
+                mod = cls(dim=dim, rank=None)
+            mod.load_state_dict(state_dict)
+            return mod
+
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            out = x + self.delta(x)
+            if self.down is not None and self.up is not None:
+                out = x + self.up(self.down(x))
+            else:
+                assert self.delta is not None
+                out = x + self.delta(x)
             return F.normalize(out, dim=-1)
 
         def info_nce_loss(
