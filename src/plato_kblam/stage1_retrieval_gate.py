@@ -176,6 +176,7 @@ def run_stage1_gate(
     artifacts_dir: str | Path = "artifacts/stage1",
     dense_model: str = "sentence-transformers/all-MiniLM-L6-v2",
     pooling: str = "mean",
+    num_distractors: int = 0,
     fit_contrastive_refiner: bool = False,
     device_pref: str = "auto",
     hf_token: Optional[str] = None,
@@ -188,7 +189,7 @@ def run_stage1_gate(
     profile = resolve_runtime(device_pref)  # type: ignore[arg-type]
     print(f"[Gate 1] Runtime: {profile.hardware_name} | dtype={profile.model_dtype}")
 
-    bench = build_medevolve_benchmark(fda_json, seed=42)
+    bench = build_medevolve_benchmark(fda_json, num_distractors=num_distractors, seed=42)
     cards = bench["cards"]
     answerable_qas = [q for q in bench["qas"] if not q.is_unanswerable and q.target_card_id]
     gold_ids = [q.target_card_id for q in answerable_qas if q.target_card_id]
@@ -638,6 +639,8 @@ def run_stage1_gate(
         "student_layer": student_layer,
         "pca_dim": pca_dim,
         "pooling": pooling,
+        "num_cards": len(cards),
+        "num_distractors": num_distractors,
         "exclude_bos": True,
         "calibration_mode": calibration_mode,
         "calibration_pairs": int(x_cal_np.shape[0]),
@@ -662,9 +665,10 @@ def run_stage1_gate(
             "random_control_maxsim_recall5": ms_ctrl_r5,
         },
     }
-    (out_dir / "gate1_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    summary_name = f"gate1_summary_d{num_distractors}.json" if num_distractors > 0 else "gate1_summary.json"
+    (out_dir / summary_name).write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"[Gate 1] Verdict: {json.dumps(summary['gate1_verdict'], indent=2)}")
-    print(f"[Gate 1] Saved -> {out_dir / 'gate1_summary.json'}")
+    print(f"[Gate 1] Saved -> {out_dir / summary_name}")
     return summary
 
 
@@ -680,6 +684,7 @@ def main() -> None:
     p.add_argument("--artifacts-dir", default="artifacts/stage1")
     p.add_argument("--dense-model", default="sentence-transformers/all-MiniLM-L6-v2")
     p.add_argument("--pooling", default="mean", choices=["mean", "last"])
+    p.add_argument("--num-distractors", type=int, default=0)
     p.add_argument("--fit-refiner", action="store_true")
     p.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     args = p.parse_args()
@@ -694,6 +699,7 @@ def main() -> None:
         artifacts_dir=args.artifacts_dir,
         dense_model=args.dense_model,
         pooling=args.pooling,
+        num_distractors=args.num_distractors,
         fit_contrastive_refiner=args.fit_refiner,
         device_pref=args.device,
     )

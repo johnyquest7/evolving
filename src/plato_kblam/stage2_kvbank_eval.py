@@ -75,6 +75,7 @@ def run_stage2_kvbank(
     use_refiner: bool = False,
     fda_json: str | Path = DEFAULT_FDA_JSON,
     output_dir: str | Path = "results/stage2_kvbank",
+    num_distractors: int = 0,
     max_qas: Optional[int] = None,
     device_pref: str = "auto",
     hf_token: Optional[str] = None,
@@ -141,7 +142,7 @@ def run_stage2_kvbank(
     elif router == "self_maxsim":
         maxsim_index = TokenMaxSimIndex(center_by_card_mean=True)
 
-    bench = build_medevolve_benchmark(fda_json, seed=42)
+    bench = build_medevolve_benchmark(fda_json, num_distractors=num_distractors, seed=42)
     cards = bench["cards"]
     card_by_id = {c.card_id: c for c in cards}
     qas = bench["qas"][:max_qas] if max_qas else bench["qas"]
@@ -321,6 +322,7 @@ def run_stage2_kvbank(
         "student_id": student_id,
         "hardware": profile.hardware_name,
         "num_cards_indexed": len(cards),
+        "num_distractors": num_distractors,
         "index_ms_per_card": round(index_sec / max(1, len(cards)) * 1000.0, 2),
         "mean_query_latency_sec": round(sum(latencies) / max(1, len(latencies)), 4),
         "metrics": agg,
@@ -328,7 +330,11 @@ def run_stage2_kvbank(
         "established_anchor_acc_after": anchor_after_acc,
     }
 
-    suffix = f"_k{top_k}" + (f"_adap{adaptive_ratio:g}" if adaptive_ratio > 1.0 else "")
+    suffix = (
+        f"_k{top_k}"
+        + (f"_adap{adaptive_ratio:g}" if adaptive_ratio > 1.0 else "")
+        + (f"_d{num_distractors}" if num_distractors > 0 else "")
+    )
     stem = f"gate2_{router}_{inject_mode}{suffix}"
     (out_dir / f"{stem}_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (out_dir / f"{stem}_samples.json").write_text(json.dumps(samples, indent=2), encoding="utf-8")
@@ -366,6 +372,7 @@ def main() -> None:
     p.add_argument("--use-refiner", action="store_true")
     p.add_argument("--fda-json", default=str(DEFAULT_FDA_JSON))
     p.add_argument("--output-dir", default="results/stage2_kvbank")
+    p.add_argument("--num-distractors", type=int, default=0)
     p.add_argument("--max-qas", type=int, default=None)
     p.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     args = p.parse_args()
@@ -386,6 +393,7 @@ def main() -> None:
         use_refiner=args.use_refiner,
         fda_json=args.fda_json,
         output_dir=args.output_dir,
+        num_distractors=args.num_distractors,
         max_qas=args.max_qas,
         device_pref=args.device,
     )

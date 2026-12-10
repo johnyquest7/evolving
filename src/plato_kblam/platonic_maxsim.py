@@ -172,8 +172,14 @@ class TokenMaxSimIndex:
       - `plato_maxsim`: Procrustes-mapped MedGemma-4B L24 card tokens vs Gemma-3-1B L20 query tokens
     """
 
-    def __init__(self, *, center_by_card_mean: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        center_by_card_mean: bool = True,
+        storage_dtype: np.dtype | type = np.float32,
+    ) -> None:
         self.center_by_card_mean = center_by_card_mean
+        self.storage_dtype = np.dtype(storage_dtype)
         self._card_tokens: dict[str, np.ndarray] = {}
         self._dirty: bool = True
         self._card_ids: list[str] = []
@@ -184,8 +190,28 @@ class TokenMaxSimIndex:
     def __len__(self) -> int:
         return len(self._card_tokens)
 
+    @property
+    def num_tokens(self) -> int:
+        """Total number of indexed non-BOS tokens across all active cards."""
+        if self._dirty:
+            self._rebuild()
+        return int(self._card_norm.shape[0]) if self._card_norm is not None else 0
+
+    def memory_bytes(self) -> int:
+        """Exact RAM footprint (bytes) of the packed normalized index arrays."""
+        if self._dirty:
+            self._rebuild()
+        total = 0
+        if self._card_norm is not None:
+            total += int(self._card_norm.nbytes)
+        if self._card_starts is not None:
+            total += int(self._card_starts.nbytes)
+        if self._mu_card is not None:
+            total += int(self._mu_card.nbytes)
+        return total
+
     def add_card(self, card_id: str, tokens: np.ndarray) -> None:
-        arr = np.asarray(tokens, dtype=np.float32)
+        arr = np.asarray(tokens, dtype=self.storage_dtype)
         if arr.ndim != 2 or arr.shape[0] == 0:
             raise ValueError(f"Expected non-empty 2D token matrix for {card_id}, got {arr.shape}.")
         self._card_tokens[card_id] = arr
@@ -208,15 +234,19 @@ class TokenMaxSimIndex:
 
         self._card_ids = list(self._card_tokens.keys())
         counts = [int(self._card_tokens[cid].shape[0]) for cid in self._card_ids]
-        packed = np.concatenate([self._card_tokens[cid] for cid in self._card_ids], axis=0)
+        packed = np.concatenate(
+            [self._card_tokens[cid].astype(np.float32, copy=False) for cid in self._card_ids],
+            axis=0,
+        )
 
         if self.center_by_card_mean:
-            self._mu_card = packed.mean(axis=0, keepdims=True)
+            self._mu_card = packed.mean(axis=0, keepdims=True).astype(np.float32)
             packed = packed - self._mu_card
         else:
             self._mu_card = None
 
-        self._card_norm = _l2_normalize_rows(packed)
+        normed = _l2_normalize_rows(packed)
+        self._card_norm = normed.astype(self.storage_dtype, copy=False)
         starts = np.zeros(len(counts), dtype=np.int64)
         if len(counts) > 1:
             starts[1:] = np.cumsum(counts[:-1])
@@ -243,7 +273,10 @@ class TokenMaxSimIndex:
             q_arr = q_arr - self._mu_card
         q_norm = _l2_normalize_rows(q_arr)
 
-        tok_sim = q_norm @ self._card_norm.T
+        if self._card_norm.dtype != np.float32:
+            tok_sim = (q_norm.astype(self._card_norm.dtype) @ self._card_norm.T).astype(np.float32)
+        else:
+            tok_sim = q_norm @ self._card_norm.T
         s_card = np.maximum.reduceat(tok_sim, self._card_starts, axis=1)  # (T_q, M_cards)
 
         if mode == "mean":

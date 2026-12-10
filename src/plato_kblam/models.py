@@ -5,6 +5,7 @@ Supports both NVIDIA CUDA (RTX 3090 bf16) and Apple Silicon MPS (MacBook Pro M5 
 
 from __future__ import annotations
 
+import re
 from contextlib import contextmanager
 from typing import Iterator, Literal, Optional, Sequence
 
@@ -435,3 +436,155 @@ def extract_multi_layer_states(
         "token_counts": token_counts,
         "norm_stats": norm_stats,
     }
+
+
+def find_word_end_token_indices(
+    tokenizer,
+    text: str,
+    *,
+    exclude_bos: bool = True,
+) -> tuple[list[int], list[Optional[int]]]:
+    """Map every whitespace-delimited word in `text` to its final overlapping non-BOS token index.
+
+    Enables N >> k token/word-level Procrustes calibration between models with *different*
+    tokenizers (e.g., Gemma-3 SentencePiece <-> Llama-3 tiktoken BPE) because both causal
+    transformers assemble the complete contextualized word representation at its final subword.
+    """
+    word_spans = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+    bos_id = getattr(tokenizer, "bos_token_id", None)
+
+    try:
+        enc = tokenizer(text, return_offsets_mapping=True, add_special_tokens=True)
+        ids = list(enc["input_ids"])
+        offsets = enc.get("offset_mapping")
+    except Exception:
+        ids = list(tokenizer.encode(text, add_special_tokens=True))
+        offsets = None
+
+    if offsets is None or len(offsets) != len(ids):
+        return ids, [None] * len(word_spans)
+
+    has_bos = exclude_bos and len(ids) > 1 and bos_id is not None and ids[0] == bos_id
+    word_tok_indices: list[Optional[int]] = []
+    for cs, ce in word_spans:
+        matched: Optional[int] = None
+        for idx, span in enumerate(offsets):
+            if has_bos and idx == 0:
+                continue
+            s, e = int(span[0]), int(span[1])
+            if e <= s:
+                continue
+            if e > cs and s < ce:
+                matched = idx
+        word_tok_indices.append(matched)
+    return ids, word_tok_indices
+
+
+@torch.no_grad()
+def extract_word_end_states(
+    model: nn.Module,
+    tokenizer,
+    prompts: Sequence[str],
+    layer_indices: Sequence[int],
+    *,
+    batch_size: int = 16,
+    exclude_bos: bool = True,
+) -> dict:
+    """Extract per-word final-subword hidden states across `layer_indices` for cross-tokenizer alignment.
+
+    Returns a dict with:
+      - `word_states`: `{layer_idx: Tensor(N_total_words, d)}` (zero vector where valid_mask is False)
+      - `valid_mask`: `list[bool]` of length `N_total_words`
+      - `word_counts`: `list[int]` number of words per prompt
+      - `mean`: `{layer_idx: Tensor(N_prompts, d)}` `<bos>`-free mean states (fallback / audit)
+    """
+    device = next(model.parameters()).device
+    pad_id = tokenizer.pad_token_id
+    bos_id = getattr(tokenizer, "bos_token_id", None)
+    layers_list = sorted(set(int(i) for i in layer_indices))
+
+    all_ids: list[list[int]] = []
+    all_word_idx: list[list[Optional[int]]] = []
+    word_counts: list[int] = []
+    valid_mask: list[bool] = []
+
+    for p in prompts:
+        ids, w_idx = find_word_end_token_indices(tokenizer, p, exclude_bos=exclude_bos)
+        all_ids.append(ids)
+        all_word_idx.append(w_idx)
+        word_counts.append(len(w_idx))
+        valid_mask.extend(w is not None for w in w_idx)
+
+    word_acc: dict[int, list[torch.Tensor]] = {l: [] for l in layers_list}
+    mean_acc: dict[int, list[torch.Tensor]] = {l: [] for l in layers_list}
+
+    for start in range(0, len(all_ids), batch_size):
+        b_ids = all_ids[start : start + batch_size]
+        b_widx = all_word_idx[start : start + batch_size]
+        max_len = max(len(x) for x in b_ids)
+
+        padded, mask, pool_mask, pad_lens = [], [], [], []
+        for ids in b_ids:
+            pad_len = max_len - len(ids)
+            pad_lens.append(pad_len)
+            padded.append([pad_id] * pad_len + ids)
+            m_row = [0] * pad_len + [1] * len(ids)
+            mask.append(m_row)
+            pm_row = list(m_row)
+            if exclude_bos and len(ids) > 1 and bos_id is not None and ids[0] == bos_id:
+                pm_row[pad_len] = 0
+            pool_mask.append(pm_row)
+
+        input_t = torch.tensor(padded, dtype=torch.long, device=device)
+        mask_t = torch.tensor(mask, dtype=torch.long, device=device)
+        pool_mask_t = torch.tensor(pool_mask, dtype=torch.long, device=device)
+
+        store: dict[int, torch.Tensor] = {}
+        with capture_layers_context(model, layers_list, store, detach=True, to_cpu=False):
+            model(input_ids=input_t, attention_mask=mask_t, use_cache=False)
+
+        m_f = pool_mask_t.unsqueeze(-1).float()
+        denom = m_f.sum(dim=1).clamp_min(1.0)
+
+        for l in layers_list:
+            h = store[l].float()  # (B, T, d)
+            mean_acc[l].append(((h * m_f).sum(dim=1) / denom).cpu())
+
+            d_model = h.shape[-1]
+            rows_b = []
+            for row_i, (pad_len, w_list) in enumerate(zip(pad_lens, b_widx)):
+                if not w_list:
+                    continue
+                gather_idx = [pad_len + w if w is not None else 0 for w in w_list]
+                gathered = h[row_i, gather_idx, :].cpu()
+                for wi, w in enumerate(w_list):
+                    if w is None:
+                        gathered[wi].zero_()
+                rows_b.append(gathered)
+            if rows_b:
+                word_acc[l].append(torch.cat(rows_b, dim=0))
+            else:
+                word_acc[l].append(torch.zeros((0, d_model), dtype=torch.float32))
+
+    return {
+        "word_states": {l: torch.cat(word_acc[l], dim=0) for l in layers_list},
+        "valid_mask": valid_mask,
+        "word_counts": word_counts,
+        "mean": {l: torch.cat(mean_acc[l], dim=0) for l in layers_list},
+    }
+
+
+def pair_cross_tokenizer_word_states(
+    states_a: torch.Tensor,
+    valid_a: Sequence[bool],
+    states_b: torch.Tensor,
+    valid_b: Sequence[bool],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select jointly valid word-end state pairs between two different tokenizers."""
+    if len(valid_a) != len(valid_b):
+        raise ValueError(f"Word count mismatch between tokenizers: {len(valid_a)} vs {len(valid_b)}.")
+    keep = [i for i, (va, vb) in enumerate(zip(valid_a, valid_b)) if va and vb]
+    if not keep:
+        return states_a[:0], states_b[:0]
+    idx = torch.tensor(keep, dtype=torch.long)
+    return states_a[idx], states_b[idx]
