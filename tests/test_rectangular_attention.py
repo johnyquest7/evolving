@@ -308,3 +308,101 @@ def test_real_gemma3_generate_cache_and_native_prefix_rope():
             eos_token_id=1,
         )
         assert kb_gen.shape[1] >= prompt_ids.shape[1] + 1
+
+
+def test_shared_prefix_block_kv_bank_matches_in_context_rag():
+    """Verify Arm 6 Shared-Prefix Positive-RoPE KV-Bank matches full in-context RAG token-for-token."""
+    from transformers import Gemma3ForCausalLM, Gemma3TextConfig
+
+    from plato_kblam.kv_bank import (
+        KV_BANK_SYSTEM_INSTRUCTION,
+        extract_card_kv_and_routing_tokens,
+    )
+
+    torch.manual_seed(7)
+    cfg = Gemma3TextConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=16,
+        sliding_window=64,
+        layer_types=["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+    )
+    model = Gemma3ForCausalLM(cfg).eval()
+
+    class MockChatTok:
+        bos_token = "<bos>"
+        bos_token_id = 2
+        eos_token_id = 1
+        pad_token_id = 0
+        chat_template = "mock"
+
+        def get_vocab(self):
+            return {"<bos>": 2, "<eos>": 1, "<end_of_turn>": 3}
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+            return f"<bos>U:{messages[0]['content']}E\nM:"
+
+        def encode(self, text, add_special_tokens=True):
+            toks = [2] if (add_special_tokens and not text.startswith("<bos>")) else []
+            for ch in text.replace("<bos>", ""):
+                toks.append(4 + (ord(ch) % 240))
+            return toks[:40] if len(toks) > 40 else toks
+
+        def decode(self, ids, skip_special_tokens=True):
+            return ",".join(str(int(x)) for x in ids)
+
+    # Use an untruncated deterministic tokenizer so prefix + card + suffix == full prompt identically
+    class ExactTok(MockChatTok):
+        def encode(self, text, add_special_tokens=True):
+            toks = [2] if (add_special_tokens and not text.startswith("<bos>")) else []
+            s = text
+            if s.startswith("<bos>"):
+                toks = [2]
+                s = s[len("<bos>") :]
+            for w in s.split():
+                toks.append(4 + (sum(ord(c) for c in w) % 240))
+            return toks
+
+    tok = ExactTok()
+    kb_cfg = PlatoKBLaMConfig(kb_layer_indices=[0, 1, 2, 3], sep_query_head=False, kb_scale_factor=None)
+    wrappers = attach_rectangular_attention(model, kb_cfg, freeze_base=True)
+
+    bank = PlatoRoutedKVBank(None, target_layers=[0, 1, 2, 3], kb_scale_factor=None)
+    prefix_ids = bank.prepare_shared_prefix(model, tok, wrappers=wrappers)
+    assert bank.has_shared_prefix and len(prefix_ids) > 5
+
+    card = MedicalCard("c0", "B1", "Journavx", "Journavx", "suzetrigine", "2025-01-30", "k", "v", "Journavx 100 mg loading")
+    kvs, r_toks = extract_card_kv_and_routing_tokens(
+        model, tok, card.card_text, target_layers=[0, 1, 2, 3], routing_layer=3, prefix_ids=prefix_ids
+    )
+    assert r_toks.shape[0] == kvs[0][0].shape[1]
+    bank.add_card(card, None, kvs)
+
+    question = "What is the dose of Journavx?"
+    res = bank.answer_query(
+        model, tok, wrappers, question, top_k=1, max_new_tokens=5, use_refusal_gate=False, routed_override=[(card, 1.0)]
+    )
+
+    # Ground-truth full in-context RAG prompt: exact same tokens as prefix + card + suffix!
+    full_user = (
+        f"{KV_BANK_SYSTEM_INSTRUCTION}\n\n"
+        f"Verified Medical Updates:\n\n{card.card_text}\n\n\n"
+        f"Question: {question}"
+    )
+    rendered = tok.apply_chat_template([{"role": "user", "content": full_user}])
+    gt_ids = torch.tensor([tok.encode(rendered, add_special_tokens=False)], dtype=torch.long)
+    with torch.no_grad(), active_kb_context(wrappers, None):
+        gt_gen = model.generate(
+            input_ids=gt_ids,
+            attention_mask=torch.ones_like(gt_ids),
+            max_new_tokens=5,
+            do_sample=False,
+            pad_token_id=0,
+            eos_token_id=[1, 3],
+        )
+    gt_ans = tok.decode(gt_gen[0, gt_ids.shape[1] :], skip_special_tokens=True).strip()
+    assert res["answer"] == gt_ans

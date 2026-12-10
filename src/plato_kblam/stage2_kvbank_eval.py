@@ -167,7 +167,7 @@ def run_stage2_kvbank(
     )
     wrappers = attach_rectangular_attention(student_model, kb_cfg, freeze_base=True)
 
-    # 1. Offline Indexing: precompute pre-RoPE, <bos>-free lossless native KV blocks (and L20 tokens for self_maxsim!)
+    # 1. Offline Indexing: prepare shared user-turn prefix (for full_depth) + precompute pre-RoPE card KVs
     bank = PlatoRoutedKVBank(
         procrustes_map=pmap,
         target_layers=target_layers,
@@ -176,6 +176,11 @@ def run_stage2_kvbank(
         min_routing_cosine=min_routing_cosine,
         refiner=refiner,
     )
+    prefix_ids: Optional[list[int]] = None
+    if inject_mode == "full_depth":
+        prefix_ids = bank.prepare_shared_prefix(student_model, student_tok, wrappers=wrappers)
+        print(f"[Gate 2] Precomputed shared user-turn system prefix ({len(prefix_ids)} tokens).")
+
     t_index0 = time.perf_counter()
     for card in tqdm(cards, desc=f"Indexing lossless native KV blocks ({router})"):
         if router == "plato_single" and card.card_id not in card_donor_views:
@@ -190,6 +195,7 @@ def run_stage2_kvbank(
                 routing_layer=effective_routing_layer,
                 apply_local_rope=False,
                 drop_bos=True,
+                prefix_ids=prefix_ids,
             )
             maxsim_index.add_card(card.card_id, card_toks)
         else:
@@ -200,6 +206,7 @@ def run_stage2_kvbank(
                 target_layers=target_layers,
                 apply_local_rope=False,
                 drop_bos=True,
+                prefix_ids=prefix_ids,
             )
         bank.add_card(card, card_donor_views.get(card.card_id), kvs)
     index_sec = time.perf_counter() - t_index0

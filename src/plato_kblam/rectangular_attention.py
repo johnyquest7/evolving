@@ -94,13 +94,13 @@ def compute_prefix_rope(
     *,
     device: torch.device,
     dtype: torch.dtype,
+    start_pos: Optional[int] = None,
 ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
-    """Compute native RoPE `(cos, sin)` for causal prefix positions `[-kb_len, ..., -1]`.
+    """Compute native RoPE `(cos, sin)` for positions `[start_pos, ..., start_pos + kb_len - 1]`.
 
+    If `start_pos` is None, defaults to negative causal prefix positions `[-kb_len, ..., -1]`.
     Works across Gemma-3 (`transformers` v5 `rotary_emb(x, pos, layer_type)` & v4 `rotary_emb_local`)
-    and Llama-3 (`rotary_emb(x, pos)`). Because RoPE is translation-invariant
-    (`R(p)^T R(j) = R(j - p)`), negative prefix positions give exact causal relative distances
-    without modifying `model.generate()`'s `position_ids` or KV cache.
+    and Llama-3 (`rotary_emb(x, pos)`).
     """
     if kb_len <= 0:
         return None
@@ -110,7 +110,8 @@ def compute_prefix_rope(
         inner = inner.language_model
     cfg = getattr(getattr(base, "config", None), "text_config", getattr(base, "config", None))
 
-    pos_ids = torch.arange(-kb_len, 0, device=device, dtype=torch.long).unsqueeze(0)  # (1, kb_len)
+    pos0 = -kb_len if start_pos is None else int(start_pos)
+    pos_ids = torch.arange(pos0, pos0 + kb_len, device=device, dtype=torch.long).unsqueeze(0)  # (1, kb_len)
     dummy = torch.zeros((1, 1, kb_len, 1), device=device, dtype=dtype)
 
     layer_types = getattr(cfg, "layer_types", None)
