@@ -44,6 +44,12 @@ from plato_kblam.models import (
     get_text_layers,
     load_model_and_tokenizer,
 )
+from plato_kblam.platonic_maxsim import (
+    merge_card_view_tokens,
+    score_platonic_maxsim,
+    score_token_maxsim,
+    split_flat_tokens,
+)
 from plato_kblam.procrustes import (
     ContrastiveProcrustesRefiner,
     ProcrustesMap,
@@ -220,10 +226,22 @@ def run_stage1_gate(
     )
     print(f"[Gate 1] Encoding {len(flat_view_texts)} card views + {len(query_texts)} queries via donor L{donor_layer}...")
     d_views = extract_multi_layer_states(
-        donor_model, donor_tok, flat_view_texts, [donor_layer], batch_size=8, exclude_bos=True
+        donor_model,
+        donor_tok,
+        flat_view_texts,
+        [donor_layer],
+        batch_size=8,
+        exclude_bos=True,
+        return_token_states=True,
     )
     d_qas = extract_multi_layer_states(
-        donor_model, donor_tok, query_texts, [donor_layer], batch_size=8, exclude_bos=True
+        donor_model,
+        donor_tok,
+        query_texts,
+        [donor_layer],
+        batch_size=8,
+        exclude_bos=True,
+        return_token_states=True,
     )
     del donor_model
     empty_device_cache(profile.device_type)
@@ -248,10 +266,22 @@ def run_stage1_gate(
         student_model, student_tok, audit_texts, student_layers, batch_size=16, exclude_bos=True
     )
     s_views = extract_multi_layer_states(
-        student_model, student_tok, flat_view_texts, student_layers, batch_size=16, exclude_bos=True
+        student_model,
+        student_tok,
+        flat_view_texts,
+        student_layers,
+        batch_size=16,
+        exclude_bos=True,
+        return_token_states=True,
     )
     s_qas = extract_multi_layer_states(
-        student_model, student_tok, query_texts, student_layers, batch_size=16, exclude_bos=True
+        student_model,
+        student_tok,
+        query_texts,
+        student_layers,
+        batch_size=16,
+        exclude_bos=True,
+        return_token_states=True,
     )
     del student_model
     empty_device_cache(profile.device_type)
@@ -372,17 +402,69 @@ def run_stage1_gate(
             "B3_vignette": bd.get("B3_vignette", {}),
         }
 
-    # Fast CPU sweep across captured student layers (both mean_no_bos & last, centered)
+    # Fast CPU sweep across captured student layers (single-vector + Token-Level Platonic MaxSim!)
+    d_card_toks = merge_card_view_tokens(
+        split_flat_tokens(d_views["tokens"][donor_layer].numpy(), d_views["token_counts"]),
+        view_slices,
+    )
+    d_query_toks = split_flat_tokens(d_qas["tokens"][donor_layer].numpy(), d_qas["token_counts"])
+    donor_self_maxsim_ranks = score_token_maxsim(d_query_toks, d_card_toks, center_corpus=True)
+    maxsim_comparison: dict[str, dict] = {
+        f"donor_self_l{donor_layer}_maxsim_{m}": _bucket_breakdown(rks)
+        for m, rks in donor_self_maxsim_ranks.items()
+    }
+
+    s_query_toks_primary = split_flat_tokens(s_qas["tokens"][student_layer].numpy(), s_qas["token_counts"])
+    ctrl_maxsim_ranks = score_platonic_maxsim(s_query_toks_primary, d_card_toks, pmap_ctrl, center_corpus=True)
+    for m, rks in ctrl_maxsim_ranks.items():
+        maxsim_comparison[f"random_control_maxsim_{m}"] = _bucket_breakdown(rks)
+
     layer_sweep: dict[str, dict] = {}
+    pmap_by_layer: dict[int, ProcrustesMap] = {}
+    best_maxsim_cfg = {
+        "layer": student_layer,
+        "mode": "sharp",
+        "overall_recall5": -1.0,
+        "overall_recall1": 0.0,
+        "B3_recall5": 0.0,
+        "B3_recall1": 0.0,
+    }
+
     for sl in student_layers:
         y_cal_l = s_cal["tokens"][sl].numpy() if same_tokenization else s_cal["mean"][sl].numpy()
         pm_l = pmap_pca if sl == student_layer else fit_procrustes(x_cal_np, y_cal_l, pca_dim=pca_dim)
+        pmap_by_layer[sl] = pm_l
         oos_l = _out_of_sample_cosine(pm_l, d_audit["mean"][donor_layer].numpy(), s_audit["mean"][sl].numpy())
 
         rk_plato_mean = _score_platonic_retrieval(s_qas["mean"][sl].numpy(), d_views_mean, pm_l, center_corpus=True)
         rk_plato_last = _score_platonic_retrieval(s_qas["last"][sl].numpy(), d_views_last, pm_l, center_corpus=True)
         sv_mean = [(cid, s_views["mean"][sl][s:e].numpy()) for cid, s, e in view_slices]
         rk_self_mean = _score_same_space_retrieval(s_qas["mean"][sl].numpy(), sv_mean, center_corpus=True)
+
+        # Token-level Platonic MaxSim & same-model student MaxSim at layer `sl`
+        s_card_toks_l = merge_card_view_tokens(
+            split_flat_tokens(s_views["tokens"][sl].numpy(), s_views["token_counts"]),
+            view_slices,
+        )
+        s_query_toks_l = split_flat_tokens(s_qas["tokens"][sl].numpy(), s_qas["token_counts"])
+        self_ms_l = score_token_maxsim(s_query_toks_l, s_card_toks_l, center_corpus=True)
+        plato_ms_l = score_platonic_maxsim(s_query_toks_l, d_card_toks, pm_l, center_corpus=True)
+
+        for m, rks in self_ms_l.items():
+            maxsim_comparison[f"student_self_l{sl}_maxsim_{m}"] = _bucket_breakdown(rks)
+        for m, rks in plato_ms_l.items():
+            bd_ms = _bucket_breakdown(rks)
+            maxsim_comparison[f"plato_l{sl}_maxsim_{m}"] = bd_ms
+            ov_r5 = bd_ms["overall"]["recall@5"]
+            if ov_r5 > best_maxsim_cfg["overall_recall5"]:
+                best_maxsim_cfg = {
+                    "layer": sl,
+                    "mode": m,
+                    "overall_recall5": ov_r5,
+                    "overall_recall1": bd_ms["overall"]["recall@1"],
+                    "B3_recall5": bd_ms.get("B3_vignette", {}).get("recall@5", 0.0),
+                    "B3_recall1": bd_ms.get("B3_vignette", {}).get("recall@1", 0.0),
+                }
 
         bd_pm = _bucket_breakdown(rk_plato_mean)
         bd_pl = _bucket_breakdown(rk_plato_last)
@@ -395,7 +477,40 @@ def run_stage1_gate(
             "plato_mean_B3": bd_pm.get("B3_vignette", {}),
             "plato_last_overall": bd_pl["overall"],
             "plato_last_B3": bd_pl.get("B3_vignette", {}),
+            "student_self_maxsim_sharp_overall": maxsim_comparison[f"student_self_l{sl}_maxsim_sharp"]["overall"],
+            "student_self_maxsim_sharp_B3": maxsim_comparison[f"student_self_l{sl}_maxsim_sharp"].get("B3_vignette", {}),
+            "plato_maxsim_sharp_overall": maxsim_comparison[f"plato_l{sl}_maxsim_sharp"]["overall"],
+            "plato_maxsim_sharp_B3": maxsim_comparison[f"plato_l{sl}_maxsim_sharp"].get("B3_vignette", {}),
         }
+
+    # Save best-layer Procrustes map + compact float16 256-d MaxSim token bank for Stage 2 Arm 6
+    best_sl = int(best_maxsim_cfg["layer"])
+    best_pmap = pmap_by_layer[best_sl]
+    if best_sl != student_layer:
+        best_pmap.save(art_dir / f"procrustes_d{donor_layer}_s{best_sl}_k{pca_dim}")
+    compact_tok_bank = {
+        cid: torch.tensor(
+            best_pmap.donor_pca_to_recipient_pca(best_pmap.encode_donor_pca(toks)),
+            dtype=torch.bfloat16,
+        )
+        for cid, toks in d_card_toks
+    }
+    torch.save(
+        {
+            "donor_id": donor_id,
+            "donor_layer": donor_layer,
+            "best_student_layer": best_sl,
+            "best_mode": best_maxsim_cfg["mode"],
+            "pca_dim": best_pmap.pca_dim,
+            "card_platonic_tokens_bf16": compact_tok_bank,
+        },
+        art_dir / "platonic_maxsim_bank.pt",
+    )
+    print(
+        f"[Gate 1] Best Token-Level Platonic MaxSim: L{best_sl} ({best_maxsim_cfg['mode']}) | "
+        f"Overall R@1={best_maxsim_cfg['overall_recall1']:.1%}, R@5={best_maxsim_cfg['overall_recall5']:.1%} | "
+        f"B3 Vignette R@1={best_maxsim_cfg['B3_recall1']:.1%}, R@5={best_maxsim_cfg['B3_recall5']:.1%}"
+    )
 
     # Optional regularized low-rank contrastive refiner (strictly B1 -> held-out B3 transfer!)
     if fit_contrastive_refiner:
@@ -454,7 +569,10 @@ def run_stage1_gate(
 
     p_r5 = results["plato_zero_shot_pca256_centered"]["overall"]["recall@5"]
     ctrl_r5 = results["random_orthogonal_control"]["overall"]["recall@5"]
-    gate1_passed = (p_r5 - ctrl_r5) >= 0.15
+    ms_r5 = float(best_maxsim_cfg["overall_recall5"])
+    ms_ctrl_r5 = maxsim_comparison[f"random_control_maxsim_{best_maxsim_cfg['mode']}"]["overall"]["recall@5"]
+    gate1_single_passed = (p_r5 - ctrl_r5) >= 0.15
+    gate1_maxsim_passed = (ms_r5 - ms_ctrl_r5) >= 0.15
 
     summary = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -473,13 +591,18 @@ def run_stage1_gate(
         "student_norm_stats": {str(k): v for k, v in s_cal["norm_stats"].items()},
         "procrustes_pca_fit_stats": pmap_pca.fit_stats,
         "retrieval_comparison": results,
+        "maxsim_comparison": maxsim_comparison,
         "k_sweep": k_sweep,
         "layer_sweep": layer_sweep,
         "gate1_verdict": {
-            "plato_beats_random_control_by_15pts": gate1_passed,
-            "delta_vs_control_recall5": round(p_r5 - ctrl_r5, 4),
+            "plato_single_vec_beats_control_by_15pts": gate1_single_passed,
+            "delta_vs_control_single_vec_recall5": round(p_r5 - ctrl_r5, 4),
             "plato_centered_overall_recall5": p_r5,
             "random_control_overall_recall5": ctrl_r5,
+            "plato_maxsim_beats_control_by_15pts": gate1_maxsim_passed,
+            "delta_vs_control_maxsim_recall5": round(ms_r5 - ms_ctrl_r5, 4),
+            "best_plato_maxsim": best_maxsim_cfg,
+            "random_control_maxsim_recall5": ms_ctrl_r5,
         },
     }
     (out_dir / "gate1_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")

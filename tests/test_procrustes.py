@@ -109,3 +109,55 @@ def test_control_map_and_contrastive_refiner_identity_init():
     reloaded = ContrastiveProcrustesRefiner.from_state_dict(lr_ref.state_dict())
     assert reloaded.rank == 8 and reloaded.dim == 32
     assert torch.allclose(reloaded(inp), lr_ref(inp), atol=1e-6)
+
+
+def test_platonic_maxsim_rescues_boilerplate_dilution():
+    from plato_kblam.platonic_maxsim import (
+        merge_card_view_tokens,
+        score_platonic_maxsim,
+        split_flat_tokens,
+    )
+
+    rng = np.random.default_rng(77)
+    d_shared, d_d, d_s = 24, 64, 48
+    u_d, _ = np.linalg.qr(rng.standard_normal((d_d, d_shared)))
+    u_s, _ = np.linalg.qr(rng.standard_normal((d_s, d_shared)))
+
+    # Fit exact Procrustes on calibration tokens
+    z_cal = rng.standard_normal((400, d_shared))
+    pmap = fit_procrustes(z_cal @ u_d.T + 1.5, 0.4 * (z_cal @ u_s.T) - 0.5, pca_dim=d_shared)
+    pmap_ctrl = make_control_map(pmap, mode="random_orthogonal", seed=11)
+
+    # 20 cards: each has 15 shared boilerplate tokens + 1 unique rare entity token
+    n_cards = 20
+    boilerplate = rng.standard_normal((15, d_shared))
+    entities = rng.standard_normal((n_cards, d_shared))
+
+    flat_card_toks = []
+    counts = []
+    slices = []
+    for i in range(n_cards):
+        c_z = np.vstack([boilerplate + 0.05 * rng.standard_normal((15, d_shared)), entities[i : i + 1]])
+        flat_card_toks.append(c_z @ u_d.T + 1.5)
+        counts.append(c_z.shape[0])
+        slices.append((f"card_{i}", i, i + 1))
+
+    card_tok_list = merge_card_view_tokens(
+        split_flat_tokens(np.concatenate(flat_card_toks, axis=0), counts),
+        slices,
+    )
+
+    # 20 queries: 12 boilerplate tokens + 1 matching entity token (heavy boilerplate dilution!)
+    query_tok_list = []
+    for i in range(n_cards):
+        q_z = np.vstack([boilerplate[:12] + 0.05 * rng.standard_normal((12, d_shared)), entities[i : i + 1]])
+        query_tok_list.append(0.4 * (q_z @ u_s.T) - 0.5)
+
+    res = score_platonic_maxsim(query_tok_list, card_tok_list, pmap, modes=("mean", "margin", "sharp"), top_k=5)
+    for mode in ("margin", "sharp"):
+        r1 = sum(1 for i, preds in enumerate(res[mode]) if preds[0] == f"card_{i}") / n_cards
+        assert r1 == 1.0, f"Expected 100% Recall@1 for {mode}, got {r1}"
+
+    ctrl = score_platonic_maxsim(query_tok_list, card_tok_list, pmap_ctrl, modes=("sharp",), top_k=5)
+    ctrl_r1 = sum(1 for i, preds in enumerate(ctrl["sharp"]) if preds[0] == f"card_{i}") / n_cards
+    assert ctrl_r1 < 0.35
