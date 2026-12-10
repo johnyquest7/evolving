@@ -359,6 +359,10 @@ def _profile_ttft_rag_vs_kvbank(
 
     device = next(student_model.parameters()).device
     assert bank._rest_template is not None
+    import transformers as _tf
+
+    tf_major = int(str(getattr(_tf, "__version__", "4")).split(".")[0])
+    cache_arg_name = "cache" if tf_major >= 5 else "past_key_values"
 
     rag_k1_ms, rag_k3_ms, kv_k1_ms, kv_k3_ms = [], [], [], []
     kv_k1_stitch_ms, kv_k3_stitch_ms = [], []
@@ -417,8 +421,8 @@ def _profile_ttft_rag_vs_kvbank(
             out = student_model(
                 input_ids=q_ids,
                 attention_mask=mask1,
-                past_key_values=cache1,
                 use_cache=True,
+                **{cache_arg_name: cache1},
             )
             _ = out.logits[0, -1, :].argmax(dim=-1)
         _sync_device(device_type)
@@ -436,8 +440,8 @@ def _profile_ttft_rag_vs_kvbank(
             out = student_model(
                 input_ids=q_ids,
                 attention_mask=mask3,
-                past_key_values=cache3,
                 use_cache=True,
+                **{cache_arg_name: cache3},
             )
             _ = out.logits[0, -1, :].argmax(dim=-1)
         _sync_device(device_type)

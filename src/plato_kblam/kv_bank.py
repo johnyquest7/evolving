@@ -846,8 +846,8 @@ class PlatoRoutedKVBank:
                     out = student_model(
                         input_ids=q_ids,
                         attention_mask=full_mask,
-                        past_key_values=assembled_cache,
                         use_cache=True,
+                        **cache_kw,
                     )
                     new_tokens = out.logits[0, -1, :].argmax(dim=-1, keepdim=True)
                 else:
