@@ -483,32 +483,88 @@ def run_stage1_gate(
             "plato_maxsim_sharp_B3": maxsim_comparison[f"plato_l{sl}_maxsim_sharp"].get("B3_vignette", {}),
         }
 
-    # Save best-layer Procrustes map + compact float16 256-d MaxSim token bank for Stage 2 Arm 6
+    # High-rank & Full-rank Procrustes MaxSim sweep at best student layer (tests subword retention for B1_direct!)
     best_sl = int(best_maxsim_cfg["layer"])
-    best_pmap = pmap_by_layer[best_sl]
-    if best_sl != student_layer:
-        best_pmap.save(art_dir / f"procrustes_d{donor_layer}_s{best_sl}_k{pca_dim}")
-    compact_tok_bank = {
-        cid: torch.tensor(
-            best_pmap.donor_pca_to_recipient_pca(best_pmap.encode_donor_pca(toks)),
-            dtype=torch.bfloat16,
+    y_cal_best = s_cal["tokens"][best_sl].numpy() if same_tokenization else s_cal["mean"][best_sl].numpy()
+    s_query_toks_best = split_flat_tokens(s_qas["tokens"][best_sl].numpy(), s_qas["token_counts"])
+
+    maxsim_rank_sweep: dict[str, dict] = {}
+    best_rank_pmap = pmap_by_layer[best_sl]
+    best_rank_tag = f"k{best_rank_pmap.pca_dim}" if best_rank_pmap.pca_dim is not None else "full"
+    max_possible_k = min(x_cal_np.shape[0], x_cal_np.shape[1], y_cal_best.shape[1])
+
+    for k_opt in (128, 256, 512, 768, None):
+        if k_opt is not None and k_opt > max_possible_k:
+            continue
+        tag = f"k={k_opt}" if k_opt is not None else "full"
+        pm_r = (
+            pmap_by_layer[best_sl]
+            if k_opt == pca_dim
+            else fit_procrustes(x_cal_np, y_cal_best, pca_dim=k_opt, scale_mode="norm_match")
         )
-        for cid, toks in d_card_toks
-    }
+        ms_r = score_platonic_maxsim(
+            s_query_toks_best, d_card_toks, pm_r, modes=("sharp", "margin"), center_corpus=True
+        )
+        bd_sharp = _bucket_breakdown(ms_r["sharp"])
+        bd_margin = _bucket_breakdown(ms_r["margin"])
+        oos_r = _out_of_sample_cosine(pm_r, d_audit["mean"][donor_layer].numpy(), s_audit["mean"][best_sl].numpy())
+        maxsim_rank_sweep[tag] = {
+            "heldout_anchor_cosine": oos_r,
+            "sharp_overall": bd_sharp["overall"],
+            "sharp_B1_direct": bd_sharp.get("B1_direct", {}),
+            "sharp_B2_override": bd_sharp.get("B2_override", {}),
+            "sharp_B3_vignette": bd_sharp.get("B3_vignette", {}),
+            "margin_overall": bd_margin["overall"],
+            "margin_B3_vignette": bd_margin.get("B3_vignette", {}),
+        }
+        maxsim_comparison[f"plato_l{best_sl}_{tag.replace('=', '')}_maxsim_sharp"] = bd_sharp
+
+        for m_name, bd_cand in (("sharp", bd_sharp), ("margin", bd_margin)):
+            ov_r5 = bd_cand["overall"]["recall@5"]
+            if ov_r5 > best_maxsim_cfg["overall_recall5"]:
+                best_maxsim_cfg = {
+                    "layer": best_sl,
+                    "rank": tag,
+                    "mode": m_name,
+                    "overall_recall5": ov_r5,
+                    "overall_recall1": bd_cand["overall"]["recall@1"],
+                    "B1_direct_recall5": bd_cand.get("B1_direct", {}).get("recall@5", 0.0),
+                    "B3_recall5": bd_cand.get("B3_vignette", {}).get("recall@5", 0.0),
+                    "B3_recall1": bd_cand.get("B3_vignette", {}).get("recall@1", 0.0),
+                }
+                best_rank_pmap = pm_r
+                best_rank_tag = f"k{k_opt}" if k_opt is not None else "full"
+
+    # Save best-layer/best-rank Procrustes map + compact bfloat16 MaxSim token bank for Stage 2 Arm 6
+    best_pmap_stem = f"procrustes_d{donor_layer}_s{best_sl}_{best_rank_tag}"
+    best_rank_pmap.save(art_dir / best_pmap_stem)
+    if best_sl != student_layer:
+        pmap_by_layer[best_sl].save(art_dir / f"procrustes_d{donor_layer}_s{best_sl}_k{pca_dim}")
+
+    compact_tok_bank = {}
+    for cid, toks in d_card_toks:
+        if best_rank_pmap.pca_dim is not None:
+            proj = best_rank_pmap.donor_pca_to_recipient_pca(best_rank_pmap.encode_donor_pca(toks))
+        else:
+            proj = best_rank_pmap.transform(toks) - best_rank_pmap.mu_recipient
+        compact_tok_bank[cid] = torch.tensor(proj, dtype=torch.bfloat16)
+
     torch.save(
         {
             "donor_id": donor_id,
             "donor_layer": donor_layer,
             "best_student_layer": best_sl,
             "best_mode": best_maxsim_cfg["mode"],
-            "pca_dim": best_pmap.pca_dim,
+            "pca_dim": best_rank_pmap.pca_dim,
+            "pmap_stem": best_pmap_stem,
             "card_platonic_tokens_bf16": compact_tok_bank,
         },
         art_dir / "platonic_maxsim_bank.pt",
     )
     print(
-        f"[Gate 1] Best Token-Level Platonic MaxSim: L{best_sl} ({best_maxsim_cfg['mode']}) | "
+        f"[Gate 1] Best Token-Level Platonic MaxSim: L{best_sl} ({best_rank_tag}, {best_maxsim_cfg['mode']}) | "
         f"Overall R@1={best_maxsim_cfg['overall_recall1']:.1%}, R@5={best_maxsim_cfg['overall_recall5']:.1%} | "
+        f"B1_direct R@5={best_maxsim_cfg.get('B1_direct_recall5', 0.0):.1%} | "
         f"B3 Vignette R@1={best_maxsim_cfg['B3_recall1']:.1%}, R@5={best_maxsim_cfg['B3_recall5']:.1%}"
     )
 
@@ -592,6 +648,7 @@ def run_stage1_gate(
         "procrustes_pca_fit_stats": pmap_pca.fit_stats,
         "retrieval_comparison": results,
         "maxsim_comparison": maxsim_comparison,
+        "maxsim_rank_sweep": maxsim_rank_sweep,
         "k_sweep": k_sweep,
         "layer_sweep": layer_sweep,
         "gate1_verdict": {

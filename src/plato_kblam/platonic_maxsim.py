@@ -20,7 +20,7 @@ Scoring modes (all 100% unsupervised, pure Platonic geometry):
 
 from __future__ import annotations
 
-from typing import Literal, Sequence
+from typing import Literal, Optional, Sequence
 
 import numpy as np
 
@@ -160,3 +160,103 @@ def score_platonic_maxsim(
         top_k=top_k,
         center_corpus=center_corpus,
     )
+
+
+class TokenMaxSimIndex:
+    """Fast online single-query Token-Level MaxSim index with O(1) add/delete.
+
+    Centers both card tokens and incoming single-query tokens by the corpus token mean `mu_card`
+    (removing decoder-only residual-stream anisotropy without requiring a batch of queries).
+    Supports both:
+      - `self_maxsim`: Gemma-3-1B L20 card tokens vs L20 query tokens (zero external retriever!)
+      - `plato_maxsim`: Procrustes-mapped MedGemma-4B L24 card tokens vs Gemma-3-1B L20 query tokens
+    """
+
+    def __init__(self, *, center_by_card_mean: bool = True) -> None:
+        self.center_by_card_mean = center_by_card_mean
+        self._card_tokens: dict[str, np.ndarray] = {}
+        self._dirty: bool = True
+        self._card_ids: list[str] = []
+        self._card_starts: Optional[np.ndarray] = None
+        self._card_norm: Optional[np.ndarray] = None
+        self._mu_card: Optional[np.ndarray] = None
+
+    def __len__(self) -> int:
+        return len(self._card_tokens)
+
+    def add_card(self, card_id: str, tokens: np.ndarray) -> None:
+        arr = np.asarray(tokens, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] == 0:
+            raise ValueError(f"Expected non-empty 2D token matrix for {card_id}, got {arr.shape}.")
+        self._card_tokens[card_id] = arr
+        self._dirty = True
+
+    def delete_card(self, card_id: str) -> bool:
+        removed = self._card_tokens.pop(card_id, None) is not None
+        if removed:
+            self._dirty = True
+        return removed
+
+    def _rebuild(self) -> None:
+        if not self._card_tokens:
+            self._card_ids = []
+            self._card_starts = None
+            self._card_norm = None
+            self._mu_card = None
+            self._dirty = False
+            return
+
+        self._card_ids = list(self._card_tokens.keys())
+        counts = [int(self._card_tokens[cid].shape[0]) for cid in self._card_ids]
+        packed = np.concatenate([self._card_tokens[cid] for cid in self._card_ids], axis=0)
+
+        if self.center_by_card_mean:
+            self._mu_card = packed.mean(axis=0, keepdims=True)
+            packed = packed - self._mu_card
+        else:
+            self._mu_card = None
+
+        self._card_norm = _l2_normalize_rows(packed)
+        starts = np.zeros(len(counts), dtype=np.int64)
+        if len(counts) > 1:
+            starts[1:] = np.cumsum(counts[:-1])
+        self._card_starts = starts
+        self._dirty = False
+
+    def retrieve(
+        self,
+        query_tokens: np.ndarray,
+        *,
+        top_k: int = 3,
+        mode: MaxSimMode = "sharp",
+    ) -> list[tuple[str, float]]:
+        """Retrieve `(card_id, score)` top-K matches for a single query `(T_q, d)` in < 2 ms."""
+        if self._dirty:
+            self._rebuild()
+        if self._card_norm is None or self._card_starts is None or not self._card_ids:
+            return []
+
+        q_arr = np.asarray(query_tokens, dtype=np.float32)
+        if q_arr.ndim == 1:
+            q_arr = q_arr[None, :]
+        if self._mu_card is not None:
+            q_arr = q_arr - self._mu_card
+        q_norm = _l2_normalize_rows(q_arr)
+
+        tok_sim = q_norm @ self._card_norm.T
+        s_card = np.maximum.reduceat(tok_sim, self._card_starts, axis=1)  # (T_q, M_cards)
+
+        if mode == "mean":
+            scores = s_card.mean(axis=0)
+        else:
+            margin = np.maximum(0.0, s_card - s_card.mean(axis=1, keepdims=True))
+            if mode == "margin":
+                scores = margin.mean(axis=0)
+            elif mode == "sharp":
+                scores = (margin ** 2).mean(axis=0)
+            else:
+                raise ValueError(f"Unknown MaxSim mode: {mode}")
+
+        k_eff = min(top_k, len(self._card_ids))
+        top_idx = np.argsort(-scores)[:k_eff]
+        return [(self._card_ids[int(i)], float(scores[int(i)])) for i in top_idx]

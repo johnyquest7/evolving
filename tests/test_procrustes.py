@@ -161,3 +161,19 @@ def test_platonic_maxsim_rescues_boilerplate_dilution():
     ctrl = score_platonic_maxsim(query_tok_list, card_tok_list, pmap_ctrl, modes=("sharp",), top_k=5)
     ctrl_r1 = sum(1 for i, preds in enumerate(ctrl["sharp"]) if preds[0] == f"card_{i}") / n_cards
     assert ctrl_r1 < 0.35
+
+    # Online single-query TokenMaxSimIndex (self_maxsim / plato_maxsim) + O(1) delete
+    from plato_kblam.platonic_maxsim import TokenMaxSimIndex
+
+    idx = TokenMaxSimIndex(center_by_card_mean=True)
+    for cid, d_toks in card_tok_list:
+        proj_c = pmap.donor_pca_to_recipient_pca(pmap.encode_donor_pca(d_toks))
+        idx.add_card(cid, proj_c)
+    assert len(idx) == n_cards
+    q0_proj = pmap.encode_recipient_pca(query_tok_list[3])
+    hits = idx.retrieve(q0_proj, top_k=3, mode="sharp")
+    assert hits[0][0] == "card_3"
+    assert idx.delete_card("card_3") is True
+    assert len(idx) == n_cards - 1
+    hits_after = idx.retrieve(q0_proj, top_k=5, mode="sharp")
+    assert all(cid != "card_3" for cid, _ in hits_after)

@@ -261,10 +261,13 @@ def test_real_gemma3_generate_cache_and_native_prefix_rope():
         def __call__(self, text, return_tensors="pt", add_special_tokens=True):
             return BatchEncoding({"input_ids": torch.tensor([[2, 20, 21, 22, 23, 24]], dtype=torch.long)})
 
-    kvs = extract_card_native_kv_blocks(
-        model, MockTok(), "card", target_layers=[0, 1, 2, 3], apply_local_rope=False, drop_bos=True
+    from plato_kblam.kv_bank import extract_card_kv_and_routing_tokens
+
+    kvs, r_toks = extract_card_kv_and_routing_tokens(
+        model, MockTok(), "card", target_layers=[0, 1, 2, 3], routing_layer=3, apply_local_rope=False, drop_bos=True
     )
     assert kvs[0][0].shape == (1, 5, 16)  # <bos> dropped cleanly (6 - 1 = 5)
+    assert r_toks.shape == (5, 64)        # <bos>-free routing tokens captured in the exact same pass!
 
     # 3. Build native prefix-RoPE ActiveKBContext and verify:
     #    (a) <bos> token 0 has exact 0.0 attention to KB (pristine attention sink)

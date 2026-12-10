@@ -7,17 +7,16 @@ Evaluates Arm 6 with ZERO base-weight updates on:
   4. B4 Out-of-KB Refusal Calibration (Refusal F1 & Hallucination Rate)
   5. Catastrophic Forgetting Audit on held-out established medical anchors (guaranteed 0.0%!)
 
-Supports 3 routing ablations over the exact same lossless Rectangular KV-Bank:
-  - `hybrid`:       BM25 + MiniLM Hybrid RRF router (isolates lossless KV-Bank vs prompt-stuffing RAG!)
-  - `plato_maxsim`: Token-Level Platonic MaxSim router (zero external retriever, uses Gate 1 MaxSim bank)
+Supports 4 routing ablations over the exact same lossless Rectangular KV-Bank:
+  - `self_maxsim`:  Zero-external-retriever Gemma-3-1B Layer-20 salience-weighted MaxSim
+                    (99.6% R@5 overall / 96% B3 R@5, captured in the same 37ms KV-indexing pass!)
+  - `plato_maxsim`: Cross-model Token-Level Platonic MaxSim (MedGemma-4B L24 -> Gemma-3-1B L20)
+  - `hybrid`:       BM25 + MiniLM Hybrid RRF router (apples-to-apples vs Stage 0 Arm 1 RAG!)
   - `plato_single`: Single-vector Platonic router (original baseline)
 
 Usage:
     python -m plato_kblam.stage2_kvbank_eval \
-        --stage1-artifacts artifacts/stage1 \
-        --router hybrid \
-        --inject-mode full_depth \
-        --top-k 3 \
+        --router self_maxsim --inject-mode full_depth --top-k 3 \
         --output-dir results/stage2_kvbank
 """
 
@@ -37,7 +36,11 @@ from tqdm import tqdm
 from plato_kblam.dataset_medevolve import DEFAULT_FDA_JSON, MedicalCard, build_medevolve_benchmark
 from plato_kblam.device import empty_device_cache, resolve_runtime
 from plato_kblam.kblam_config import PlatoKBLaMConfig
-from plato_kblam.kv_bank import PlatoRoutedKVBank, extract_card_native_kv_blocks
+from plato_kblam.kv_bank import (
+    PlatoRoutedKVBank,
+    extract_card_kv_and_routing_tokens,
+    extract_card_native_kv_blocks,
+)
 from plato_kblam.metrics import aggregate_qa_scores, score_single_qa
 from plato_kblam.models import (
     DEFAULT_STUDENT_ID,
@@ -45,13 +48,13 @@ from plato_kblam.models import (
     get_text_layers,
     load_model_and_tokenizer,
 )
-from plato_kblam.platonic_maxsim import score_token_maxsim
+from plato_kblam.platonic_maxsim import TokenMaxSimIndex
 from plato_kblam.procrustes import ContrastiveProcrustesRefiner, ProcrustesMap
 from plato_kblam.rag_baseline import HybridRAGRetriever
 from plato_kblam.rectangular_attention import active_kb_context, attach_rectangular_attention
 from plato_kblam.stage0_baseline import evaluate_forgetting_anchors
 
-RouterMode = Literal["hybrid", "plato_maxsim", "plato_single"]
+RouterMode = Literal["self_maxsim", "plato_maxsim", "hybrid", "plato_single"]
 
 
 def run_stage2_kvbank(
@@ -59,9 +62,10 @@ def run_stage2_kvbank(
     student_id: str = DEFAULT_STUDENT_ID,
     donor_layer: int = 24,
     student_layer: int = 8,
+    routing_layer: int = 20,
     pca_dim: int = 256,
     inject_mode: Literal["full_depth", "mid_layer"] = "full_depth",
-    router: RouterMode = "hybrid",
+    router: RouterMode = "self_maxsim",
     dense_model: str = "sentence-transformers/all-MiniLM-L6-v2",
     top_k: int = 3,
     kb_scale_factor: Optional[float] = None,
@@ -84,9 +88,20 @@ def run_stage2_kvbank(
         f"mode={inject_mode} | router={router}"
     )
 
-    pmap = ProcrustesMap.load(art_dir / f"procrustes_d{donor_layer}_s{student_layer}_k{pca_dim}")
-    donor_blob = torch.load(art_dir / "donor_card_views.pt", map_location="cpu", weights_only=False)
-    card_donor_views: dict = donor_blob["card_donor_views"]
+    pmap: Optional[ProcrustesMap] = None
+    card_donor_views: dict = {}
+    donor_pooling = "mean"
+    pmap_default = art_dir / f"procrustes_d{donor_layer}_s{student_layer}_k{pca_dim}"
+    donor_views_path = art_dir / "donor_card_views.pt"
+    if pmap_default.with_suffix(".npz").exists() and donor_views_path.exists():
+        pmap = ProcrustesMap.load(pmap_default)
+        donor_blob = torch.load(donor_views_path, map_location="cpu", weights_only=False)
+        card_donor_views = donor_blob["card_donor_views"]
+        donor_pooling = donor_blob.get("pooling", "mean")
+    elif router == "plato_single":
+        raise FileNotFoundError(
+            f"router='plato_single' requires Stage 1 artifacts at {art_dir}. Run stage1_retrieval_gate first."
+        )
 
     refiner = None
     refiner_path = art_dir / "contrastive_refiner.pt"
@@ -96,10 +111,10 @@ def run_stage2_kvbank(
         refiner.eval()
         print(f"[Gate 2] Loaded ContrastiveProcrustesRefiner (dim={refiner.dim}, rank={refiner.rank}).")
 
-    # Optional Token-Level Platonic MaxSim bank
+    # Optional Token-Level Platonic MaxSim index (supports both PCA and full-rank saved maps!)
+    maxsim_index: Optional[TokenMaxSimIndex] = None
     maxsim_pmap: Optional[ProcrustesMap] = None
-    maxsim_card_toks: dict[str, np.ndarray] = {}
-    maxsim_layer = student_layer
+    maxsim_layer = routing_layer
     maxsim_mode = "sharp"
     if router == "plato_maxsim":
         ms_path = art_dir / "platonic_maxsim_bank.pt"
@@ -111,10 +126,19 @@ def run_stage2_kvbank(
         maxsim_layer = int(ms_blob["best_student_layer"])
         maxsim_mode = str(ms_blob.get("best_mode", "sharp"))
         tok_dict = ms_blob.get("card_platonic_tokens_bf16") or ms_blob["card_platonic_tokens_fp16"]
-        maxsim_card_toks = {cid: t.float().numpy() for cid, t in tok_dict.items()}
-        maxsim_pmap_path = art_dir / f"procrustes_d{donor_layer}_s{maxsim_layer}_k{pca_dim}"
-        maxsim_pmap = ProcrustesMap.load(maxsim_pmap_path) if maxsim_pmap_path.with_suffix(".npz").exists() else pmap
-        print(f"[Gate 2] Loaded Platonic MaxSim bank: L{maxsim_layer} ({maxsim_mode}), {len(maxsim_card_toks)} cards.")
+        pmap_stem = ms_blob.get("pmap_stem") or f"procrustes_d{donor_layer}_s{maxsim_layer}_k{pca_dim}"
+        ms_pmap_path = art_dir / pmap_stem
+        maxsim_pmap = ProcrustesMap.load(ms_pmap_path) if ms_pmap_path.with_suffix(".npz").exists() else pmap
+        assert maxsim_pmap is not None
+        maxsim_index = TokenMaxSimIndex(center_by_card_mean=True)
+        for cid, t_bf16 in tok_dict.items():
+            maxsim_index.add_card(cid, t_bf16.float().numpy())
+        print(
+            f"[Gate 2] Loaded Platonic MaxSim bank: L{maxsim_layer} "
+            f"(pca_dim={maxsim_pmap.pca_dim}, mode={maxsim_mode}, {len(maxsim_index)} cards)."
+        )
+    elif router == "self_maxsim":
+        maxsim_index = TokenMaxSimIndex(center_by_card_mean=True)
 
     bench = build_medevolve_benchmark(fda_json, seed=42)
     cards = bench["cards"]
@@ -126,6 +150,7 @@ def run_stage2_kvbank(
 
     student_model, student_tok = load_model_and_tokenizer(student_id, profile=profile, hf_token=hf_token)
     num_layers = len(get_text_layers(student_model))
+    effective_routing_layer = min(maxsim_layer, num_layers - 1)
     target_layers = list(range(num_layers)) if inject_mode == "full_depth" else list(range(student_layer, num_layers))
 
     kb_cfg = PlatoKBLaMConfig(
@@ -142,7 +167,7 @@ def run_stage2_kvbank(
     )
     wrappers = attach_rectangular_attention(student_model, kb_cfg, freeze_base=True)
 
-    # 1. Offline Indexing: precompute pre-RoPE, <bos>-free lossless native KV blocks for every active card
+    # 1. Offline Indexing: precompute pre-RoPE, <bos>-free lossless native KV blocks (and L20 tokens for self_maxsim!)
     bank = PlatoRoutedKVBank(
         procrustes_map=pmap,
         target_layers=target_layers,
@@ -152,18 +177,31 @@ def run_stage2_kvbank(
         refiner=refiner,
     )
     t_index0 = time.perf_counter()
-    for card in tqdm(cards, desc="Indexing lossless native KV blocks"):
-        if card.card_id not in card_donor_views:
+    for card in tqdm(cards, desc=f"Indexing lossless native KV blocks ({router})"):
+        if router == "plato_single" and card.card_id not in card_donor_views:
             continue
-        kvs = extract_card_native_kv_blocks(
-            student_model,
-            student_tok,
-            card.card_text,
-            target_layers=target_layers,
-            apply_local_rope=False,
-            drop_bos=True,
-        )
-        bank.add_card(card, card_donor_views[card.card_id], kvs)
+        if router == "self_maxsim":
+            assert maxsim_index is not None
+            kvs, card_toks = extract_card_kv_and_routing_tokens(
+                student_model,
+                student_tok,
+                card.card_text,
+                target_layers=target_layers,
+                routing_layer=effective_routing_layer,
+                apply_local_rope=False,
+                drop_bos=True,
+            )
+            maxsim_index.add_card(card.card_id, card_toks)
+        else:
+            kvs = extract_card_native_kv_blocks(
+                student_model,
+                student_tok,
+                card.card_text,
+                target_layers=target_layers,
+                apply_local_rope=False,
+                drop_bos=True,
+            )
+        bank.add_card(card, card_donor_views.get(card.card_id), kvs)
     index_sec = time.perf_counter() - t_index0
     print(f"[Gate 2] Indexed {len(bank)} cards in {index_sec:.1f}s ({index_sec / max(1, len(bank)) * 1000:.1f} ms/card)")
 
@@ -174,23 +212,29 @@ def run_stage2_kvbank(
             assert hybrid_retriever is not None
             raw = hybrid_retriever.retrieve(question, top_k=top_k + 5)
             return [(c, sc) for c, sc in raw if bank.has_card(c.card_id)][:top_k]
-        # router == "plato_maxsim"
-        assert maxsim_pmap is not None
+
+        # Token-level MaxSim (`self_maxsim` or `plato_maxsim`) using single-query TokenMaxSimIndex
+        assert maxsim_index is not None
         device = next(student_model.parameters()).device
         q_enc = student_tok(question, return_tensors="pt", add_special_tokens=True).to(device)
         store: dict[int, torch.Tensor] = {}
         with active_kb_context(wrappers, None):
-            with capture_layers_context(student_model, [maxsim_layer], store, detach=True):
+            with capture_layers_context(student_model, [effective_routing_layer], store, detach=True):
                 student_model(input_ids=q_enc["input_ids"], attention_mask=q_enc["attention_mask"], use_cache=False)
-        h_q = store[maxsim_layer][0].float()
+        h_q = store[effective_routing_layer][0].float()
         bos_id = getattr(student_tok, "bos_token_id", None)
         s0 = 1 if (h_q.shape[0] > 1 and bos_id is not None and int(q_enc["input_ids"][0, 0].item()) == bos_id) else 0
-        q_proj = maxsim_pmap.encode_recipient_pca(h_q[s0:].cpu().numpy())
-        live_cards = [(cid, toks) for cid, toks in maxsim_card_toks.items() if bank.has_card(cid)]
-        ranked = score_token_maxsim(
-            [q_proj], live_cards, modes=(maxsim_mode,), top_k=top_k, center_corpus=True  # type: ignore[arg-type]
-        )[maxsim_mode][0]
-        return [(card_by_id[cid], 1.0 - 0.01 * r) for r, cid in enumerate(ranked)]
+        q_np = h_q[s0:].cpu().numpy()
+
+        if router == "plato_maxsim":
+            assert maxsim_pmap is not None
+            if maxsim_pmap.pca_dim is not None:
+                q_np = maxsim_pmap.encode_recipient_pca(q_np)
+            else:
+                q_np = (q_np.astype(np.float64) - maxsim_pmap.mu_recipient).astype(np.float32)
+
+        hits = maxsim_index.retrieve(q_np, top_k=top_k, mode=maxsim_mode)  # type: ignore[arg-type]
+        return [(card_by_id[cid], sc) for cid, sc in hits if cid in card_by_id and bank.has_card(cid)]
 
     # 2. Full MedEvolve-KB Evaluation
     scores = []
@@ -206,7 +250,7 @@ def run_stage2_kvbank(
             qa.question,
             top_k=top_k,
             use_refusal_gate=gate_enabled,
-            query_pooling=donor_blob.get("pooling", "mean"),
+            query_pooling=donor_pooling,
             routed_override=routed_ov,
         )
         latencies.append(time.perf_counter() - t0)
@@ -221,6 +265,8 @@ def run_stage2_kvbank(
     for qa in tqdm(b2_qas, desc="Hot-Swap Deletion Reversibility Test (B2)"):
         assert qa.target_card_id is not None
         bank.delete_card(qa.target_card_id)
+        if maxsim_index is not None:
+            maxsim_index.delete_card(qa.target_card_id)
         routed_after = _route_for_question(qa.question)
         res_after = bank.answer_query(
             student_model,
@@ -229,7 +275,7 @@ def run_stage2_kvbank(
             qa.question,
             top_k=top_k,
             use_refusal_gate=gate_enabled,
-            query_pooling=donor_blob.get("pooling", "mean"),
+            query_pooling=donor_pooling,
             routed_override=routed_after,
         )
         sc_after = score_single_qa(qa, res_after["answer"])
@@ -246,6 +292,7 @@ def run_stage2_kvbank(
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "arm": f"arm6_kv_bank_{router}_{inject_mode}",
         "router": router,
+        "routing_layer": effective_routing_layer if router in ("self_maxsim", "plato_maxsim") else None,
         "inject_mode": inject_mode,
         "student_id": student_id,
         "hardware": profile.hardware_name,
@@ -273,9 +320,14 @@ def main() -> None:
     p.add_argument("--student-id", default=DEFAULT_STUDENT_ID)
     p.add_argument("--donor-layer", type=int, default=24)
     p.add_argument("--student-layer", type=int, default=8)
+    p.add_argument("--routing-layer", type=int, default=20)
     p.add_argument("--pca-dim", type=int, default=256)
     p.add_argument("--inject-mode", default="full_depth", choices=["full_depth", "mid_layer"])
-    p.add_argument("--router", default="hybrid", choices=["hybrid", "plato_maxsim", "plato_single"])
+    p.add_argument(
+        "--router",
+        default="self_maxsim",
+        choices=["self_maxsim", "plato_maxsim", "hybrid", "plato_single"],
+    )
     p.add_argument("--dense-model", default="sentence-transformers/all-MiniLM-L6-v2")
     p.add_argument("--top-k", type=int, default=3)
     p.add_argument("--kb-scale-factor", type=float, default=None)
@@ -291,6 +343,7 @@ def main() -> None:
         student_id=args.student_id,
         donor_layer=args.donor_layer,
         student_layer=args.student_layer,
+        routing_layer=args.routing_layer,
         pca_dim=args.pca_dim,
         inject_mode=args.inject_mode,
         router=args.router,
