@@ -1,0 +1,36 @@
+# Python & environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Heavy artifacts, model weights, KV caches, checkpoints
+artifacts/
+checkpoints/
+outputs/
+cache/
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.npy
+*.npz
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.ipynb_checkpoints/
+
+# Secrets
+.env
+.env.local
+hf_token.txt

@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "plato-kblam"
+version = "0.1.0"
+description = "Plato-KBLaM: Injecting Evolving FDA Pharmacology Knowledge into Small Language Models via Platonic Key Alignment and Rectangular Attention"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.4.0",
+    "transformers>=4.51.0",
+    "accelerate>=1.2.0",
+    "peft>=0.14.0",
+    "sentence-transformers>=3.3.0",
+    "rank-bm25>=0.2.2",
+    "numpy>=1.26.0",
+    "scipy>=1.13.0",
+    "scikit-learn>=1.5.0",
+    "matplotlib>=3.9.0",
+    "tqdm>=4.66.0",
+    "rich>=13.9.0",
+    "huggingface-hub>=0.27.0",
+    "requests>=2.32.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "jupyter>=1.1.0",
+    "ipykernel>=6.29.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

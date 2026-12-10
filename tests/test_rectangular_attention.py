@@ -1,0 +1,200 @@
+"""Unit tests for RectangularAttentionWrapper, UnifiedKBEncoder, and Arm 6 PlatoRoutedKVBank.
+
+Verifies on synthetic Gemma-3-like (1 KV head, q_norm/k_norm, sliding-window mask) and
+Llama-3-like (GQA) modules:
+  1. Bit-exact base equivalence when `active_kb is None`.
+  2. KB prefix is EXEMPT from sliding-window truncation!
+  3. Gradients flow cleanly into `UnifiedKBEncoder` + `q_proj_new` while base weights stay frozen.
+  4. Arm 6 `PlatoRoutedKVBank` supports O(1) add -> route -> delete reversibility.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from plato_kblam.dataset_medevolve import MedicalCard
+from plato_kblam.kb_encoder import UnifiedKBEncoder
+from plato_kblam.kblam_config import PlatoKBLaMConfig
+from plato_kblam.kv_bank import PlatoRoutedKVBank
+from plato_kblam.procrustes import fit_procrustes
+from plato_kblam.rectangular_attention import (
+    ActiveKBContext,
+    RectangularAttentionWrapper,
+    _apply_rotary_pos_emb,
+    _repeat_kv,
+    active_kb_context,
+    attach_rectangular_attention,
+)
+
+
+class MockGemma3Attention(nn.Module):
+    """Minimal faithful replica of Gemma-3-1B-IT attention (4 Q heads, 1 KV head, QK-norm)."""
+
+    def __init__(self, hidden_size: int = 64, num_heads: int = 4, num_kv_heads: int = 1, head_dim: int = 16):
+        super().__init__()
+        self.head_dim = head_dim
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        self.num_kv_groups = num_heads // num_kv_heads
+        self.scaling = 1.0 / math.sqrt(head_dim)
+        self.q_proj = nn.Linear(hidden_size, num_heads * head_dim, bias=False)
+        self.k_proj = nn.Linear(hidden_size, num_kv_heads * head_dim, bias=False)
+        self.v_proj = nn.Linear(hidden_size, num_kv_heads * head_dim, bias=False)
+        self.o_proj = nn.Linear(num_heads * head_dim, hidden_size, bias=False)
+        self.q_norm = nn.RMSNorm(head_dim)
+        self.k_norm = nn.RMSNorm(head_dim)
+
+    def forward(self, hidden_states, position_embeddings=None, attention_mask=None, **kwargs):
+        bsz, q_len, _ = hidden_states.shape
+        q = self.q_norm(self.q_proj(hidden_states).view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2))
+        k = self.k_norm(self.k_proj(hidden_states).view(bsz, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2))
+        v = self.v_proj(hidden_states).view(bsz, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        if position_embeddings is not None:
+            q, k = _apply_rotary_pos_emb(q, k, position_embeddings[0], position_embeddings[1])
+        k = _repeat_kv(k, self.num_kv_groups)
+        v = _repeat_kv(v, self.num_kv_groups)
+        logits = torch.matmul(q, k.transpose(2, 3)) * self.scaling
+        if attention_mask is not None:
+            logits = logits + attention_mask
+        w = F.softmax(logits, dim=-1, dtype=torch.float32).to(hidden_states.dtype)
+        out = torch.matmul(w, v).transpose(1, 2).contiguous().reshape(bsz, q_len, -1)
+        return self.o_proj(out), None
+
+
+class MockDecoderLayer(nn.Module):
+    def __init__(self, hidden_size: int = 64):
+        super().__init__()
+        self.self_attn = MockGemma3Attention(hidden_size=hidden_size)
+
+    def forward(self, x, position_embeddings=None, attention_mask=None):
+        out, _ = self.self_attn(x, position_embeddings=position_embeddings, attention_mask=attention_mask)
+        return x + out
+
+
+class MockGemma3Model(nn.Module):
+    def __init__(self, num_layers: int = 6, hidden_size: int = 64):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList([MockDecoderLayer(hidden_size) for _ in range(num_layers)])
+
+    def forward(self, x, position_embeddings=None, attention_mask=None):
+        for layer in self.model.layers:
+            x = layer(x, position_embeddings=position_embeddings, attention_mask=attention_mask)
+        return x
+
+
+def _make_rope(bsz: int, seq_len: int, head_dim: int):
+    cos = torch.ones(bsz, seq_len, head_dim)
+    sin = torch.zeros(bsz, seq_len, head_dim)
+    return cos, sin
+
+
+def test_bit_exact_equivalence_when_kb_inactive():
+    torch.manual_seed(0)
+    model = MockGemma3Model(num_layers=6, hidden_size=64)
+    x = torch.randn(2, 10, 64)
+    rope = _make_rope(2, 10, 16)
+
+    with torch.no_grad():
+        base_out = model(x, position_embeddings=rope)
+
+    cfg = PlatoKBLaMConfig(kb_layer_indices=[1, 3, 4], sep_query_head=True)
+    wrappers = attach_rectangular_attention(model, cfg, freeze_base=True)
+
+    with torch.no_grad(), active_kb_context(wrappers, None):
+        wrapped_out = model(x, position_embeddings=rope)
+
+    assert torch.equal(base_out, wrapped_out)
+
+
+def test_sliding_window_kb_exemption_and_gradient_flow():
+    torch.manual_seed(1)
+    model = MockGemma3Model(num_layers=6, hidden_size=64)
+    cfg = PlatoKBLaMConfig(kb_layer_indices=[2, 3], sep_query_head=True, slots_per_fact=4)
+    wrappers = attach_rectangular_attention(model, cfg, freeze_base=True)
+
+    encoder = UnifiedKBEncoder(
+        cfg,
+        key_in_dim=32,
+        val_in_dim=32,
+        num_kv_heads=1,
+        head_dim=16,
+        hidden_dim=32,
+    )
+
+    x = torch.randn(2, 12, 64)
+    rope = _make_rope(2, 12, 16)
+
+    # Build a strict sliding-window mask (window=3) for prompt tokens
+    neg = torch.finfo(torch.float32).min
+    sw_mask = torch.full((2, 1, 12, 12), neg)
+    for i in range(12):
+        for j in range(max(0, i - 2), i + 1):
+            sw_mask[:, :, i, j] = 0.0
+
+    key_embs = torch.randn(5, 32)
+    val_embs = torch.randn(5, 32)
+    layer_kvs = encoder(key_embs, val_embs)
+    assert layer_kvs[2][0].shape == (1, 20, 16)  # 5 facts * 4 slots
+
+    kb_ctx = ActiveKBContext(
+        layer_kvs=layer_kvs,
+        kb_scale_factor=10.0,
+        dynamic_sparsify=False,
+        capture_kb_attn=True,
+    )
+    with active_kb_context(wrappers, kb_ctx):
+        out = model(x, position_embeddings=rope, attention_mask=sw_mask)
+
+    # Every prompt token (even position 11, far outside window=3!) MUST attend to KB prefix
+    kb_attn = kb_ctx.captured_kb_attn[2]  # (2, 4, 12, 20)
+    assert kb_attn[:, :, -1, :].sum(dim=-1).min().item() > 0.05
+
+    # Backprop verifies encoder & q_proj_new get gradients while base weights remain frozen
+    out.pow(2).mean().backward()
+    assert encoder.projector_k.net[0].weight.grad is not None
+    assert wrappers[2].q_proj_new.weight.grad is not None
+    assert wrappers[2].orig_attn.q_proj.weight.grad is None
+
+
+def test_arm6_kv_bank_add_route_and_hotswap_delete():
+    rng = np.random.default_rng(42)
+    n, d_d, d_s = 120, 64, 48
+    z = rng.standard_normal((n, 16))
+    u_d, _ = np.linalg.qr(rng.standard_normal((d_d, 16)))
+    u_s, _ = np.linalg.qr(rng.standard_normal((d_s, 16)))
+    pmap = fit_procrustes(z @ u_d.T, z @ u_s.T, pca_dim=16)
+
+    bank = PlatoRoutedKVBank(pmap, target_layers=[0, 1], student_key_layer=0)
+    dummy_kvs = {0: (torch.zeros(1, 4, 16), torch.zeros(1, 4, 16)), 1: (torch.zeros(1, 4, 16), torch.zeros(1, 4, 16))}
+
+    for i in range(5):
+        card = MedicalCard(
+            card_id=f"c_{i}",
+            bucket="B1_fda",
+            entity_name=f"Drug_{i}",
+            brand_name=f"Drug_{i}",
+            active_ingredient=f"gen_{i}",
+            approval_date="2026-01-01",
+            key_text=f"Drug_{i}",
+            value_text="50 mg daily",
+            card_text=f"Drug_{i} 50 mg daily",
+        )
+        bank.add_card(card, (z[i : i + 1] @ u_d.T), dummy_kvs)
+
+    assert len(bank) == 5
+    # Student state corresponding to card #3 must route to card #3 at Rank 1!
+    routed = bank.route_from_student_state((z[3] @ u_s.T), top_k=3)
+    assert routed[0][0].card_id == "c_3"
+    assert routed[0][1] > 0.99
+
+    # Hot-swap delete card #3 -> immediately disappears from routing
+    assert bank.delete_card("c_3") is True
+    assert len(bank) == 4
+    routed_after = bank.route_from_student_state((z[3] @ u_s.T), top_k=5)
+    assert all(c.card_id != "c_3" for c, _ in routed_after)
