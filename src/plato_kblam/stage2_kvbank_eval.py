@@ -68,6 +68,7 @@ def run_stage2_kvbank(
     router: RouterMode = "self_maxsim",
     dense_model: str = "sentence-transformers/all-MiniLM-L6-v2",
     top_k: int = 3,
+    adaptive_ratio: float = 0.0,
     kb_scale_factor: Optional[float] = None,
     min_routing_cosine: float = 0.22,
     use_refusal_gate: Optional[bool] = None,
@@ -212,13 +213,23 @@ def run_stage2_kvbank(
     index_sec = time.perf_counter() - t_index0
     print(f"[Gate 2] Indexed {len(bank)} cards in {index_sec:.1f}s ({index_sec / max(1, len(bank)) * 1000:.1f} ms/card)")
 
+    def _select_cards(hits: list[tuple[MedicalCard, float]]) -> list[tuple[MedicalCard, float]]:
+        if not hits:
+            return []
+        if adaptive_ratio > 1.0 and len(hits) >= 2 and hits[1][1] > 0.0:
+            if (hits[0][1] / hits[1][1]) >= adaptive_ratio:
+                return [hits[0]]
+        # Place highest-ranked card LAST (immediately before Question:) to align with 1B recency bias
+        return list(reversed(hits[:top_k]))
+
     def _route_for_question(question: str) -> Optional[list[tuple[MedicalCard, float]]]:
         if router == "plato_single":
             return None
         if router == "hybrid":
             assert hybrid_retriever is not None
             raw = hybrid_retriever.retrieve(question, top_k=top_k + 5)
-            return [(c, sc) for c, sc in raw if bank.has_card(c.card_id)][:top_k]
+            live = [(c, sc) for c, sc in raw if bank.has_card(c.card_id)][:top_k]
+            return _select_cards(live)
 
         # Token-level MaxSim (`self_maxsim` or `plato_maxsim`) using single-query TokenMaxSimIndex
         assert maxsim_index is not None
@@ -241,11 +252,13 @@ def run_stage2_kvbank(
                 q_np = (q_np.astype(np.float64) - maxsim_pmap.mu_recipient).astype(np.float32)
 
         hits = maxsim_index.retrieve(q_np, top_k=top_k, mode=maxsim_mode)  # type: ignore[arg-type]
-        return [(card_by_id[cid], sc) for cid, sc in hits if cid in card_by_id and bank.has_card(cid)]
+        live = [(card_by_id[cid], sc) for cid, sc in hits if cid in card_by_id and bank.has_card(cid)]
+        return _select_cards(live)
 
     # 2. Full MedEvolve-KB Evaluation
     scores = []
     latencies = []
+    cards_used = []
     samples = []
     for qa in tqdm(qas, desc=f"Evaluating Arm 6 ({router} + {inject_mode})"):
         t0 = time.perf_counter()
@@ -261,6 +274,7 @@ def run_stage2_kvbank(
             routed_override=routed_ov,
         )
         latencies.append(time.perf_counter() - t0)
+        cards_used.append(len(res["routed_cards"]))
         sc = score_single_qa(qa, res["answer"])
         scores.append(sc)
         if len(samples) < 25:
@@ -301,6 +315,9 @@ def run_stage2_kvbank(
         "router": router,
         "routing_layer": effective_routing_layer if router in ("self_maxsim", "plato_maxsim") else None,
         "inject_mode": inject_mode,
+        "top_k": top_k,
+        "adaptive_ratio": adaptive_ratio,
+        "mean_cards_injected": round(sum(cards_used) / max(1, len(cards_used)), 2),
         "student_id": student_id,
         "hardware": profile.hardware_name,
         "num_cards_indexed": len(cards),
@@ -311,7 +328,8 @@ def run_stage2_kvbank(
         "established_anchor_acc_after": anchor_after_acc,
     }
 
-    stem = f"gate2_{router}_{inject_mode}"
+    suffix = f"_k{top_k}" + (f"_adap{adaptive_ratio:g}" if adaptive_ratio > 1.0 else "")
+    stem = f"gate2_{router}_{inject_mode}{suffix}"
     (out_dir / f"{stem}_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (out_dir / f"{stem}_samples.json").write_text(json.dumps(samples, indent=2), encoding="utf-8")
 
@@ -337,6 +355,12 @@ def main() -> None:
     )
     p.add_argument("--dense-model", default="sentence-transformers/all-MiniLM-L6-v2")
     p.add_argument("--top-k", type=int, default=3)
+    p.add_argument(
+        "--adaptive-ratio",
+        type=float,
+        default=0.0,
+        help="If > 1.0 (e.g., 1.5), inject only Rank-1 card when score_1 / score_2 >= ratio (eliminates distractor bleed).",
+    )
     p.add_argument("--kb-scale-factor", type=float, default=None)
     p.add_argument("--min-routing-cosine", type=float, default=0.22)
     p.add_argument("--use-refiner", action="store_true")
@@ -356,6 +380,7 @@ def main() -> None:
         router=args.router,
         dense_model=args.dense_model,
         top_k=args.top_k,
+        adaptive_ratio=args.adaptive_ratio,
         kb_scale_factor=args.kb_scale_factor,
         min_routing_cosine=args.min_routing_cosine,
         use_refiner=args.use_refiner,
