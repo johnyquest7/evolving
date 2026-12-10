@@ -94,6 +94,108 @@ def load_model_and_tokenizer(
     return model, tokenizer
 
 
+CHAT_TURN_END_TOKENS: tuple[str, ...] = ("<end_of_turn>", "<|eot_id|>", "<|im_end|>")
+
+
+def format_chat_prompt(
+    tokenizer,
+    user_text: str,
+    system_text: Optional[str] = None,
+) -> tuple[str, bool]:
+    """Render an instruction prompt with `tokenizer.apply_chat_template` when available.
+
+    Uses a single user turn containing `system_text + user_text` so it works identically across
+    Gemma-3-IT, MedGemma, Llama-3-Instruct, and Qwen without template system-role errors.
+    Returns `(rendered_prompt, used_chat_template)`.
+    """
+    content = f"{system_text.strip()}\n\n{user_text.strip()}" if system_text else user_text.strip()
+    if getattr(tokenizer, "chat_template", None) and hasattr(tokenizer, "apply_chat_template"):
+        try:
+            rendered = tokenizer.apply_chat_template(
+                [{"role": "user", "content": content}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            return rendered, True
+        except Exception:
+            pass
+    return f"{content}\nAnswer:", False
+
+
+def encode_chat_prompt(
+    tokenizer,
+    user_text: str,
+    system_text: Optional[str] = None,
+    *,
+    device: Optional[torch.device] = None,
+):
+    """Tokenize a chat-formatted prompt without duplicating `<bos>` when already added by template."""
+    rendered, used_template = format_chat_prompt(tokenizer, user_text, system_text=system_text)
+    bos = getattr(tokenizer, "bos_token", None)
+    add_special = not (used_template and isinstance(bos, str) and len(bos) > 0 and rendered.startswith(bos))
+    enc = tokenizer(rendered, return_tensors="pt", add_special_tokens=add_special)
+    if device is not None:
+        enc = enc.to(device)
+    return enc
+
+
+def get_stop_token_ids(model: Optional[nn.Module], tokenizer) -> list[int] | int | None:
+    """Return all valid stop/EOS token IDs including Gemma-3 `<end_of_turn>` and Llama-3 `<|eot_id|>`."""
+    ids: list[int] = []
+
+    def _add(val) -> None:
+        if isinstance(val, int) and val >= 0 and val not in ids:
+            ids.append(val)
+        elif isinstance(val, (list, tuple, set)):
+            for x in val:
+                if isinstance(x, int) and x >= 0 and x not in ids:
+                    ids.append(x)
+
+    gen_cfg = getattr(model, "generation_config", None) if model is not None else None
+    if gen_cfg is not None:
+        _add(getattr(gen_cfg, "eos_token_id", None))
+    _add(getattr(tokenizer, "eos_token_id", None))
+
+    vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
+    added = getattr(tokenizer, "added_tokens_encoder", {}) or {}
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    for tok_str in CHAT_TURN_END_TOKENS:
+        tid = None
+        if tok_str in vocab:
+            tid = vocab[tok_str]
+        elif tok_str in added:
+            tid = added[tok_str]
+        elif not vocab and hasattr(tokenizer, "convert_tokens_to_ids"):
+            cand = tokenizer.convert_tokens_to_ids(tok_str)
+            if isinstance(cand, int) and cand >= 0 and cand != unk_id:
+                tid = cand
+        _add(tid)
+
+    if not ids:
+        return None
+    return ids if len(ids) > 1 else ids[0]
+
+
+def get_primary_turn_end_token_id(model: Optional[nn.Module], tokenizer) -> int:
+    """Return the chat turn-end token ID (`<end_of_turn>` / `<|eot_id|>`) for SFT/KBLaM labels, else EOS."""
+    vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
+    added = getattr(tokenizer, "added_tokens_encoder", {}) or {}
+    for tok_str in CHAT_TURN_END_TOKENS:
+        if tok_str in vocab and isinstance(vocab[tok_str], int):
+            return int(vocab[tok_str])
+        if tok_str in added and isinstance(added[tok_str], int):
+            return int(added[tok_str])
+    eos = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(eos, int):
+        return eos
+    stop = get_stop_token_ids(model, tokenizer)
+    if isinstance(stop, list) and stop:
+        return int(stop[0])
+    if isinstance(stop, int):
+        return stop
+    return 0
+
+
 def _unpack_layer_output(output):
     if isinstance(output, tuple):
         return output[0], True

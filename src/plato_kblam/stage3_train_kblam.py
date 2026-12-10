@@ -43,7 +43,14 @@ from plato_kblam.kblam_config import (
     make_plato_localized_layers,
 )
 from plato_kblam.metrics import aggregate_qa_scores, score_single_qa
-from plato_kblam.models import DEFAULT_STUDENT_ID, get_text_layers, load_model_and_tokenizer
+from plato_kblam.models import (
+    DEFAULT_STUDENT_ID,
+    encode_chat_prompt,
+    get_primary_turn_end_token_id,
+    get_stop_token_ids,
+    get_text_layers,
+    load_model_and_tokenizer,
+)
 from plato_kblam.procrustes import ProcrustesMap
 from plato_kblam.rectangular_attention import (
     ActiveKBContext,
@@ -56,11 +63,11 @@ ArmType = Literal["lora", "classic_kblam", "plato_kblam_1", "plato_kblam_4"]
 
 
 def _format_qa_pair(question: str, answer: str) -> tuple[str, str]:
-    prefix = (
+    user_prompt = (
         "You are a clinical pharmacology assistant. Answer concisely and preserve exact dosages.\n\n"
-        f"Question: {question}\nAnswer: "
+        f"Question: {question}"
     )
-    return prefix, answer
+    return user_prompt, answer
 
 
 def _encode_sentence_embeddings(texts: list[str], model_name: str) -> np.ndarray:
@@ -104,6 +111,8 @@ def _train_lora_arm(
     model.train()
 
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
+    turn_end_id = get_primary_turn_end_token_id(model, tok)
+    stop_ids = get_stop_token_ids(model, tok)
     history = []
     step = 0
     for ep in range(epochs):
@@ -111,9 +120,9 @@ def _train_lora_arm(
         opt.zero_grad(set_to_none=True)
         accum_loss = 0.0
         for i, qa in enumerate(tqdm(train_qas, desc=f"[Arm 2 LoRA] Epoch {ep+1}/{epochs}")):
-            prefix, ans = _format_qa_pair(qa.question, qa.expected_answer)
-            p_ids = tok.encode(prefix, add_special_tokens=True)
-            a_ids = tok.encode(ans, add_special_tokens=False) + [tok.eos_token_id]
+            user_prompt, ans = _format_qa_pair(qa.question, qa.expected_answer)
+            p_ids = encode_chat_prompt(tok, user_prompt)["input_ids"][0].tolist()
+            a_ids = tok.encode(ans, add_special_tokens=False) + [turn_end_id]
             full_ids = torch.tensor([p_ids + a_ids], dtype=torch.long, device=profile.device)
             labels = full_ids.clone()
             labels[:, : len(p_ids)] = -100
@@ -139,11 +148,15 @@ def _train_lora_arm(
     # Evaluate on held-out / full QAs + Catastrophic Forgetting on established medical anchors!
     scores = []
     for qa in tqdm(eval_qas, desc="[Arm 2 LoRA] Evaluating"):
-        prefix, _ = _format_qa_pair(qa.question, "")
-        enc = tok(prefix, return_tensors="pt", add_special_tokens=True).to(profile.device)
+        user_prompt, _ = _format_qa_pair(qa.question, "")
+        enc = encode_chat_prompt(tok, user_prompt, device=profile.device)
         with torch.no_grad():
             gen = model.generate(
-                **enc, max_new_tokens=128, do_sample=False, pad_token_id=tok.pad_token_id
+                **enc,
+                max_new_tokens=128,
+                do_sample=False,
+                pad_token_id=tok.pad_token_id,
+                eos_token_id=stop_ids,
             )
         pred = tok.decode(gen[0, enc["input_ids"].shape[1] :], skip_special_tokens=True).strip()
         scores.append(score_single_qa(qa, pred))
@@ -248,6 +261,8 @@ def _train_kblam_arm(
     total_steps = max(1, math.ceil((len(train_qas) * epochs) / grad_accum))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=lr * 0.05)
 
+    turn_end_id = get_primary_turn_end_token_id(model, tok)
+    stop_ids = get_stop_token_ids(model, tok)
     history = []
     step = 0
     all_card_indices = list(range(len(cards)))
@@ -258,9 +273,9 @@ def _train_kblam_arm(
         accum_loss = 0.0
 
         for i, qa in enumerate(tqdm(train_qas, desc=f"[{arm}] Epoch {ep+1}/{epochs}")):
-            prefix, ans = _format_qa_pair(qa.question, qa.expected_answer)
-            p_ids = tok.encode(prefix, add_special_tokens=True)
-            a_ids = tok.encode(ans, add_special_tokens=False) + [tok.eos_token_id]
+            user_prompt, ans = _format_qa_pair(qa.question, qa.expected_answer)
+            p_ids = encode_chat_prompt(tok, user_prompt)["input_ids"][0].tolist()
+            a_ids = tok.encode(ans, add_special_tokens=False) + [turn_end_id]
             full_ids = torch.tensor([p_ids + a_ids], dtype=torch.long, device=profile.device)
             labels = full_ids.clone()
             labels[:, : len(p_ids)] = -100
@@ -327,11 +342,15 @@ def _train_kblam_arm(
 
     scores = []
     for qa in tqdm(eval_qas, desc=f"[{arm}] Evaluating on full KB ({len(cards)} cards)"):
-        prefix, _ = _format_qa_pair(qa.question, "")
-        enc = tok(prefix, return_tensors="pt", add_special_tokens=True).to(profile.device)
+        user_prompt, _ = _format_qa_pair(qa.question, "")
+        enc = encode_chat_prompt(tok, user_prompt, device=profile.device)
         with torch.no_grad(), active_kb_context(wrappers, eval_kb_ctx):
             gen = model.generate(
-                **enc, max_new_tokens=128, do_sample=False, pad_token_id=tok.pad_token_id
+                **enc,
+                max_new_tokens=128,
+                do_sample=False,
+                pad_token_id=tok.pad_token_id,
+                eos_token_id=stop_ids,
             )
         pred = tok.decode(gen[0, enc["input_ids"].shape[1] :], skip_special_tokens=True).strip()
         scores.append(score_single_qa(qa, pred))

@@ -77,17 +77,176 @@ def extract_numeric_tokens(text: str) -> list[str]:
     return seen
 
 
+_FDA_SECTION_HEADER_RE = re.compile(
+    r"^\d+(?:\.\d+)?\s+"
+    r"(?:(?i:Mechanism of Action|Dosage and Administration|Indications and Usage|"
+    r"Contraindications|Warnings and Precautions|Recommended Dosage|"
+    r"Clinical Pharmacology|Pharmacodynamics|Pharmacokinetics)"
+    r"|[A-Z][A-Z\s&/\-]{3,45})\b[\s:.\-]*"
+)
+
+_MOA_STOPWORDS = {
+    "mechanism", "action", "selective", "selectively", "human", "humanized",
+    "antagonist", "agonist", "inhibitor", "inhibitors", "blocker", "blockers",
+    "binds", "binding", "bound", "inhibits", "inhibit", "blocks", "block",
+    "blocking", "activates", "activate", "modulates", "modulate", "targets",
+    "target", "targeting", "reduces", "reduce", "reducing", "increases",
+    "increase", "decreases", "decrease", "monoclonal", "antibody", "antibodies",
+    "receptors", "receptor", "protein", "proteins", "system", "pathway",
+    "pathways", "effect", "effects", "activity", "clinical", "patients",
+    "patient", "treatment", "treat", "treating", "through", "which", "where",
+    "while", "including", "primarily", "approximately", "specifically",
+    "specific", "directly", "direct", "reversibly", "reversible", "irreversible",
+    "potent", "affinity", "high-affinity", "dissociation", "constant",
+    "constants", "recombinant", "fusion", "small-molecule", "small", "molecule",
+    "compound", "substance", "product", "therapy", "therapeutic", "disease",
+    "disorder", "cells", "cellular", "mediated", "associated", "resulting",
+    "leading", "thereby", "exact", "unknown", "fully", "understood",
+    "established", "elucidated", "demonstrated", "induces", "induce", "causes",
+    "cause", "prevents", "prevent", "following", "within", "between", "other",
+    "these", "their", "about", "after", "before", "during", "under", "above",
+    "below", "kappa", "lambda", "igg1", "igg2", "igg4", "orally", "oral",
+    "administered", "exerts", "exert", "works", "agent", "drugs", "medication",
+    "class", "subtype", "subtypes", "form", "forms", "human", "adult", "adults",
+    "level", "levels", "concentration", "concentrations", "signaling", "signal",
+    "microbiology", "clinical", "pharmacology", "see", "also", "that", "with",
+    "from", "into", "this", "have", "been", "were", "both", "such", "more",
+    "than", "most", "only", "used", "using", "upon", "over", "each", "some",
+    "effector", "enzyme", "enzymes", "channel", "channels", "glycoprotein",
+    "peptide", "peptides", "picomolar", "nanomolar", "micromolar", "respectively",
+}
+
+_MOA_EXCLUDED_ACRONYMS = {
+    "FDA", "DNA", "RNA", "USA", "ATP", "IGG", "IGG1", "IGG2", "IGG4",
+    "KD", "PM", "NM", "UM", "IV", "SC", "PO", "MG", "KG", "ML", "IU",
+}
+
+_INDICATION_STOPWORDS = {
+    "treatment", "treat", "treating", "patients", "patient", "adults", "adult",
+    "pediatric", "children", "indicated", "approved", "disease", "disorder",
+    "associated", "certain", "years", "older", "whose", "following", "after",
+    "prior", "before", "during", "other", "therapy", "therapies", "prevent",
+    "prevention", "reduce", "reducing", "manage", "management", "moderate",
+    "severe", "chronic", "acute", "primary", "secondary", "without", "within",
+}
+
+
+def _normalize_dashes(text: str) -> str:
+    text = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2212]", "-", text)
+    text = text.replace("\u2018", "'").replace("\u2019", "'").replace("\u00a0", " ")
+    return text
+
+
 def _clean_section(text: str, max_len: int = 320) -> str:
     if not text:
         return ""
-    # Strip leading FDA section headers like "2 DOSAGE AND ADMINISTRATION"
-    text = re.sub(r"^\d+(?:\.\d+)?\s+[A-Z][A-Z\s&/\-]{3,45}\s+", "", text.strip())
+    text = _normalize_dashes(text.strip())
+    # Strip leading FDA section headers (both ALL-CAPS and mixed-case like "12.1 Mechanism of Action")
+    text = _FDA_SECTION_HEADER_RE.sub("", text, count=1)
+    # Strip inline section cross-references like "[see Microbiology (12.4)]" and "( 2.1 )"
+    text = re.sub(r"\[\s*see\b[^\]]*\]", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\(\s*\d+(?:\.\d+)?(?:\s*,\s*\d+(?:\.\d+)?)*\s*\)", "", text)
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) <= max_len:
         return text
     cut = text[:max_len].rsplit(".", 1)[0]
     return (cut + ".") if len(cut) > 80 else (text[:max_len].rstrip() + "...")
+
+
+def _name_exclusion_tokens(brand: str, generic: str) -> set[str]:
+    excl: set[str] = set()
+    for raw in (brand, generic):
+        norm = _normalize_dashes(raw).lower()
+        excl.add(norm)
+        for part in re.split(r"[\s,;/()\-]+", norm):
+            if len(part) >= 2:
+                excl.add(part)
+    return excl
+
+
+def _extract_moa_from_span(span: str, excl: set[str]) -> tuple[list[str], list[str]]:
+    targets: list[str] = []
+    terms: list[str] = []
+    # Split on whitespace and slashes so "P/neurokinin" yields "neurokinin" cleanly
+    raw_tokens: list[str] = []
+    for chunk in _normalize_dashes(span).split():
+        cleaned = chunk.strip(".,()[]:;\"'")
+        if "/" in cleaned and not re.match(r"^[A-Z0-9\-]+/[A-Z0-9\-]+$", cleaned):
+            raw_tokens.extend(p.strip(".,()[]:;\"'") for p in cleaned.split("/"))
+        else:
+            raw_tokens.append(cleaned)
+
+    for tok in raw_tokens:
+        if not tok:
+            continue
+        low = tok.lower()
+        if low in excl or low in _MOA_STOPWORDS:
+            continue
+        if any(part in excl for part in low.split("-") if len(part) >= 5):
+            continue
+
+        alpha_cnt = sum(c.isalpha() for c in tok)
+        has_upper = any(c.isupper() for c in tok)
+        has_digit = any(c.isdigit() for c in tok)
+        is_all_caps = tok.isupper() and alpha_cnt >= 3
+        is_target_sym = (
+            tok[0].isalpha()
+            and alpha_cnt >= 2
+            and (
+                (has_upper and has_digit and len(tok) <= 14)
+                or (is_all_caps and 3 <= len(tok) <= 8)
+            )
+        )
+        if is_target_sym and tok.upper() not in _MOA_EXCLUDED_ACRONYMS:
+            if low not in targets:
+                targets.append(low)
+            continue
+
+        if len(low) >= 5 and alpha_cnt >= 4 and low not in terms:
+            terms.append(low)
+    return targets, terms
+
+
+def _extract_moa_keywords(moa: str, brand: str, generic: str) -> list[str]:
+    """Extract informative pharmacological targets/terms from MoA, excluding drug name & filler words."""
+    excl = _name_exclusion_tokens(brand, generic)
+    norm_moa = _normalize_dashes(moa)
+    # Prioritize the first sentence to avoid negative "no affinity for X" follow-up clauses
+    first_sent = re.split(r"(?<=[.!?])\s+", norm_moa, maxsplit=1)[0]
+    targets, terms = _extract_moa_from_span(first_sent, excl)
+    if len(targets) + len(terms) < 2 and len(first_sent) < len(norm_moa):
+        t2, w2 = _extract_moa_from_span(norm_moa[len(first_sent) :], excl)
+        for x in t2:
+            if x not in targets:
+                targets.append(x)
+        for x in w2:
+            if x not in terms:
+                terms.append(x)
+
+    selected = (targets + terms)[:4]
+    if selected:
+        return selected
+
+    fallback = [
+        t.strip(".,()[]:;\"'").lower()
+        for t in norm_moa.split()
+        if len(t.strip(".,()[]:;\"'")) >= 4
+        and t.strip(".,()[]:;\"'").lower() not in excl
+        and t.strip(".,()[]:;\"'").lower() not in {"drug", "with", "that", "from", "this", "action", "mechanism"}
+    ]
+    return fallback[:3] or [generic.lower()]
+
+
+def _extract_indication_keywords(use_short: str, generic: str) -> list[str]:
+    """Extract active ingredient + specific clinical indication terms for B1_direct scoring."""
+    kws: list[str] = [_normalize_dashes(generic).lower().split()[0]]
+    for raw in _normalize_dashes(use_short).split():
+        w = raw.strip(".,()[]:;\"'").lower()
+        if len(w) >= 5 and w not in _INDICATION_STOPWORDS and w not in kws:
+            kws.append(w)
+        if len(kws) >= 4:
+            break
+    return kws
 
 
 # --- Curated B2 Counterfactual Institutional Protocol Overrides ---
@@ -675,7 +834,7 @@ def build_medevolve_benchmark(
                 bucket="B1_direct",
                 question=f"What is the active ingredient and FDA-approved indication for {brand}?",
                 expected_answer=f"{brand} ({generic}), approved {date_str}, is indicated {use_short}.",
-                accepted_keywords=[generic.lower().split()[0], *([w.lower() for w in use_short.split() if len(w) > 5][:3])],
+                accepted_keywords=_extract_indication_keywords(use_short, generic),
                 target_card_id=card.card_id,
                 subject_span=brand,
             )
@@ -698,14 +857,14 @@ def build_medevolve_benchmark(
 
         # QA 1C: Mechanism of Action (for openFDA-verified labels with MoA)
         if moa:
-            moa_terms = [w.strip(".,()[]:;").lower() for w in moa.split() if len(w.strip(".,()[]:;")) >= 6][:4]
+            moa_terms = _extract_moa_keywords(moa, brand, generic)
             qas.append(
                 ClinicalQA(
                     qa_id=f"b1_moa_{d['id']}",
                     bucket="B1_mechanism",
                     question=f"What is the pharmacological mechanism of action of {brand} ({generic})?",
                     expected_answer=moa,
-                    accepted_keywords=moa_terms or [generic.lower()],
+                    accepted_keywords=moa_terms,
                     target_card_id=card.card_id,
                     subject_span=brand,
                 )

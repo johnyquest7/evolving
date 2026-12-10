@@ -33,7 +33,12 @@ import torch
 import torch.nn as nn
 
 from plato_kblam.dataset_medevolve import MedicalCard
-from plato_kblam.models import capture_layers_context, get_text_layers
+from plato_kblam.models import (
+    capture_layers_context,
+    encode_chat_prompt,
+    get_stop_token_ids,
+    get_text_layers,
+)
 from plato_kblam.procrustes import ContrastiveProcrustesRefiner, ProcrustesMap
 from plato_kblam.rectangular_attention import (
     ActiveKBContext,
@@ -260,19 +265,13 @@ class PlatoRoutedKVBank:
     ) -> dict:
         """End-to-end Arm 6 inference: Layer-8 Platonic routing -> Lossless Rectangular KV generation."""
         device = next(student_model.parameters()).device
-        prompt = (
-            "You are a clinical pharmacology assistant. Answer concisely and preserve exact dosages, "
-            "frequencies, and drug names from your clinical memory. If the drug is unknown or absent "
-            "from memory, reply: 'I do not have verified information about this medication in my knowledge base.'\n\n"
-            f"Question: {question}\nAnswer:"
-        )
-        enc = student_tokenizer(prompt, return_tensors="pt", add_special_tokens=True).to(device)
 
-        # Stage A: Fast Layer-8 hidden state extraction (base model, no KB active)
+        # Stage A: Fast Layer-8 hidden state extraction on raw question tokens (matches Stage 1 distribution!)
+        q_enc = student_tokenizer(question, return_tensors="pt", add_special_tokens=True).to(device)
         store: dict[int, torch.Tensor] = {}
         with active_kb_context(wrappers, None):
             with capture_layers_context(student_model, [self.student_key_layer], store, detach=True):
-                student_model(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"], use_cache=False)
+                student_model(input_ids=q_enc["input_ids"], attention_mask=q_enc["attention_mask"], use_cache=False)
 
         h_l8 = store[self.student_key_layer][0].float()  # (T, d_S)
         q_state = h_l8.mean(dim=0).cpu().numpy() if query_pooling == "mean" else h_l8[-1].cpu().numpy()
@@ -292,7 +291,16 @@ class PlatoRoutedKVBank:
         selected_ids = [c.card_id for c, _ in routed]
         kb_ctx = self.build_active_kb_context(selected_ids)
 
-        # Stage B: Lossless Rectangular Attention generation with selected precomputed KV blocks
+        # Stage B: Lossless Rectangular Attention generation using chat template + proper turn-end EOS
+        prompt = (
+            "You are a clinical pharmacology assistant. Answer concisely and preserve exact dosages, "
+            "frequencies, and drug names from your clinical memory. Only if the drug is absent "
+            "from memory, reply exactly: 'I do not have verified information about this medication in my knowledge base.'\n\n"
+            f"Question: {question}"
+        )
+        enc = encode_chat_prompt(student_tokenizer, prompt, device=device)
+        stop_ids = get_stop_token_ids(student_model, student_tokenizer)
+
         with active_kb_context(wrappers, kb_ctx):
             gen = student_model.generate(
                 input_ids=enc["input_ids"],
@@ -300,7 +308,7 @@ class PlatoRoutedKVBank:
                 max_new_tokens=max_new_tokens,
                 do_sample=False,
                 pad_token_id=student_tokenizer.pad_token_id,
-                eos_token_id=student_tokenizer.eos_token_id,
+                eos_token_id=stop_ids,
             )
 
         new_tokens = gen[0, enc["input_ids"].shape[1] :]

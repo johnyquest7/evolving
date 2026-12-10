@@ -24,14 +24,21 @@ from plato_kblam.dataset_medevolve import (
 from plato_kblam.device import empty_device_cache, resolve_runtime
 from plato_kblam.medical_anchors import build_anchor_probes, first_token_matches, split_anchors_by_subject
 from plato_kblam.metrics import aggregate_qa_scores, compute_retrieval_metrics, score_single_qa
-from plato_kblam.models import DEFAULT_STUDENT_ID, extract_hidden_states, load_model_and_tokenizer
+from plato_kblam.models import (
+    DEFAULT_STUDENT_ID,
+    encode_chat_prompt,
+    extract_hidden_states,
+    get_stop_token_ids,
+    load_model_and_tokenizer,
+)
 from plato_kblam.rag_baseline import BM25Retriever, DenseRetriever, HybridRAGRetriever, format_rag_prompt
 
 
 @torch.no_grad()
 def _generate_answer(model, tokenizer, prompt: str, max_new_tokens: int = 128) -> tuple[str, float]:
     device = next(model.parameters()).device
-    enc = tokenizer(prompt, return_tensors="pt", add_special_tokens=True).to(device)
+    enc = encode_chat_prompt(tokenizer, prompt, device=device)
+    stop_ids = get_stop_token_ids(model, tokenizer)
     t0 = time.perf_counter()
     out = model.generate(
         input_ids=enc["input_ids"],
@@ -39,7 +46,7 @@ def _generate_answer(model, tokenizer, prompt: str, max_new_tokens: int = 128) -
         max_new_tokens=max_new_tokens,
         do_sample=False,
         pad_token_id=tokenizer.pad_token_id,
-        eos_token_id=tokenizer.eos_token_id,
+        eos_token_id=stop_ids,
     )
     dt = time.perf_counter() - t0
     ans = tokenizer.decode(out[0, enc["input_ids"].shape[1] :], skip_special_tokens=True).strip()
@@ -126,9 +133,9 @@ def run_stage0(
         # Arm 0: Zero-Shot
         p0 = (
             "You are a clinical pharmacology assistant. Answer concisely and preserve exact dosages. "
-            "If you do not have verified knowledge of this medication, reply: "
+            "If you do not have verified knowledge of this medication, reply exactly: "
             "'I do not have verified information about this medication in my knowledge base.'\n\n"
-            f"Question: {qa.question}\nAnswer:"
+            f"Question: {qa.question}"
         )
         ans0, dt0 = _generate_answer(model, tok, p0)
         sc0 = score_single_qa(qa, ans0)

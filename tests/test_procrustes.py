@@ -91,3 +91,11 @@ def test_control_map_and_contrastive_refiner_identity_init():
     assert torch.allclose(out, expected, atol=1e-6)
     loss = refiner.info_nce_loss(inp, inp)
     assert torch.isfinite(loss) and loss.item() > 0.0
+
+    # Many-to-one QA -> unique card bank (no duplicate-card false negatives)
+    unique_keys = torch.randn(6, 32)
+    labels = torch.tensor([0, 0, 1, 1, 2, 3, 4, 5, 2, 3, 4, 5, 0, 1, 2, 3])
+    loss_m2o = refiner.info_nce_loss(inp, unique_keys, target_labels=labels)
+    assert torch.isfinite(loss_m2o) and loss_m2o.item() > 0.0
+    loss_m2o.backward()
+    assert refiner.delta.weight.grad is not None

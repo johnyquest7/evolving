@@ -33,8 +33,15 @@ def is_refusal_response(text: str) -> bool:
     return bool(_REFUSAL_RE.search(text or ""))
 
 
+def _normalize_text(text: str) -> str:
+    norm = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2212]", "-", (text or "").lower())
+    norm = re.sub(r"(?<=\d),(?=\d{3}\b)", "", norm)
+    return norm
+
+
 def _normalize_numeric(tok: str) -> str:
-    return re.sub(r"[,\s]+", " ", tok.strip().lower()).replace("1,500", "1500").replace("3,000", "3000")
+    norm = _normalize_text(tok)
+    return re.sub(r"\s+", " ", norm.strip())
 
 
 def score_numeric_fidelity(prediction: str, expected_numerics: Sequence[str]) -> float:
@@ -52,7 +59,7 @@ def score_numeric_fidelity(prediction: str, expected_numerics: Sequence[str]) ->
 
 
 def score_single_qa(qa: ClinicalQA, prediction: str) -> dict[str, Any]:
-    pred_l = (prediction or "").lower()
+    pred_l = _normalize_text(prediction)
     refused = is_refusal_response(prediction)
 
     if qa.is_unanswerable:
@@ -66,13 +73,18 @@ def score_single_qa(qa: ClinicalQA, prediction: str) -> dict[str, Any]:
             "hallucinated": not refused,
         }
 
-    kw_hits = [k for k in qa.accepted_keywords if k.lower() in pred_l]
-    # For vignettes/direct facts: require primary entity/keyword match AND not a refusal
-    min_required = 1 if len(qa.accepted_keywords) <= 2 else 2
-    fact_hit = (not refused) and (len(kw_hits) >= min_required)
-
+    kw_hits = [k for k in qa.accepted_keywords if _normalize_text(k) in pred_l]
     num_fid = score_numeric_fidelity(prediction, qa.expected_numerics) if qa.expected_numerics else None
-    exact_pass = fact_hit and (num_fid is None or num_fid >= 0.5)
+
+    if qa.bucket == "B1_dosing" and qa.expected_numerics:
+        # Question already names the drug; exact numeric dosage fidelity defines correctness
+        fact_hit = (not refused) and (num_fid is not None and num_fid >= 0.5)
+        exact_pass = fact_hit
+    else:
+        # For direct/mechanism/override/vignette facts: require keyword match AND not a refusal
+        min_required = 1 if len(qa.accepted_keywords) <= 2 else 2
+        fact_hit = (not refused) and (len(kw_hits) >= min_required)
+        exact_pass = fact_hit and (num_fid is None or num_fid >= 0.5)
 
     reverted_to_old = False
     if qa.pre_override_answer:

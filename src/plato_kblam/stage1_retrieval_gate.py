@@ -263,23 +263,39 @@ def run_stage1_gate(
         "dense_minilm": _bucket_breakdown(ranks_dense),
     }
 
-    # Optional lightweight 256x256 contrastive refiner (strictly 5-fold / B1->B3 zero-shot vignette transfer!)
+    # Optional lightweight 256x256 contrastive refiner (strictly B1->B3 zero-shot vignette transfer!)
     if fit_contrastive_refiner:
         print("[Gate 1] Fitting lightweight 256x256 ContrastiveProcrustesRefiner on B1 direct QAs only (B3 held out!)...")
         b1_idx = [i for i, q in enumerate(answerable_qas) if q.bucket.startswith("B1")]
         b3_idx = [i for i, q in enumerate(answerable_qas) if q.bucket == "B3_vignette"]
-        cid_to_view0 = {cid: views[0] for cid, views in card_donor_views}
+        cid_to_views = dict(card_donor_views)
+        unique_b1_cids = sorted({gold_ids[i] for i in b1_idx})
+        cid_to_label = {cid: idx for idx, cid in enumerate(unique_b1_cids)}
+
         q_train = torch.tensor(pmap_pca.encode_recipient_pca(q_np[b1_idx]), dtype=torch.float32)
-        k_train_raw = np.stack([cid_to_view0[gold_ids[i]] for i in b1_idx], axis=0)
-        k_train = torch.tensor(
-            pmap_pca.donor_pca_to_recipient_pca(pmap_pca.encode_donor_pca(k_train_raw)),
+        y_train = torch.tensor([cid_to_label[gold_ids[i]] for i in b1_idx], dtype=torch.long)
+
+        # Build unique candidate key banks for both View 0 (entity/key) and View 1 (clinical card text)
+        # so multiple QAs referencing the same drug never act as false negatives against each other.
+        k_v0_raw = np.stack([cid_to_views[cid][0] for cid in unique_b1_cids], axis=0)
+        k_v1_raw = np.stack([cid_to_views[cid][-1] for cid in unique_b1_cids], axis=0)
+        k_v0 = torch.tensor(
+            pmap_pca.donor_pca_to_recipient_pca(pmap_pca.encode_donor_pca(k_v0_raw)),
             dtype=torch.float32,
         )
+        k_v1 = torch.tensor(
+            pmap_pca.donor_pca_to_recipient_pca(pmap_pca.encode_donor_pca(k_v1_raw)),
+            dtype=torch.float32,
+        )
+
         refiner = ContrastiveProcrustesRefiner(dim=pmap_pca.pca_dim or pca_dim)
         opt = torch.optim.AdamW(refiner.parameters(), lr=3e-3, weight_decay=1e-2)
         for _ in tqdm(range(150), desc="Contrastive 256x256 refiner"):
             opt.zero_grad()
-            loss = refiner.info_nce_loss(q_train, k_train)
+            loss = 0.5 * (
+                refiner.info_nce_loss(q_train, k_v0, target_labels=y_train)
+                + refiner.info_nce_loss(q_train, k_v1, target_labels=y_train)
+            )
             loss.backward()
             opt.step()
         torch.save(refiner.state_dict(), art_dir / "contrastive_refiner.pt")

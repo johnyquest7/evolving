@@ -60,3 +60,19 @@ def test_numeric_dosage_extraction():
     assert "14 days" in nums
     assert "4 mg/kg" in nums
     assert "6 months" in nums
+
+
+def test_b1_mechanism_keywords_clean_and_target_specific():
+    bench = build_medevolve_benchmark(DEFAULT_FDA_JSON, seed=42)
+    moas = [q for q in bench["qas"] if q.bucket == "B1_mechanism"]
+    assert len(moas) >= 60
+    for q in moas:
+        assert "mechanism" not in q.accepted_keywords
+        assert "action" not in q.accepted_keywords
+        assert not q.expected_answer.lower().startswith("12.1 mechanism")
+    # Tradipitant (Nereus): must target NK1 and NOT leak 5-HT3 from negative clause or echo its own name
+    trad = [q for q in moas if "tradipitant" in q.question.lower()]
+    assert len(trad) == 1
+    assert "nk1" in trad[0].accepted_keywords
+    assert "5-ht3" not in trad[0].accepted_keywords
+    assert "tradipitant" not in trad[0].accepted_keywords

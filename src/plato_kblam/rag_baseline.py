@@ -90,11 +90,10 @@ def format_rag_prompt(question: str, retrieved_cards: Sequence[MedicalCard]) -> 
     """Standard grounded clinical RAG prompt with explicit refusal instruction."""
     ctx = "\n\n".join(c.card_text for c in retrieved_cards)
     return (
-        "You are a clinical pharmacology assistant. Answer the question using ONLY the verified "
-        "medical updates provided below. Preserve exact dosages, frequencies, and drug names. "
-        "If the medication or answer is not present in the provided updates, explicitly reply: "
-        "'I do not have verified information about this medication in my knowledge base.'\n\n"
+        "You are a clinical pharmacology assistant. Answer the question concisely using ONLY "
+        "the verified medical updates below. Preserve exact drug names, dosages, and schedules. "
+        "Only if the asked medication or answer is completely absent from the updates below, "
+        "reply exactly: 'I do not have verified information about this medication in my knowledge base.'\n\n"
         f"Verified Medical Updates:\n{ctx}\n\n"
-        f"Question: {question}\n"
-        "Answer:"
+        f"Question: {question}"
     )

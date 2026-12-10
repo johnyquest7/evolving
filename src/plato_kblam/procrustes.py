@@ -342,10 +342,17 @@ if nn is not None:
             out = x + self.delta(x)
             return F.normalize(out, dim=-1)
 
-        def info_nce_loss(self, query_vecs: torch.Tensor, key_vecs: torch.Tensor) -> torch.Tensor:
+        def info_nce_loss(
+            self,
+            query_vecs: torch.Tensor,
+            key_vecs: torch.Tensor,
+            target_labels: Optional[torch.Tensor] = None,
+        ) -> torch.Tensor:
             q = self.forward(query_vecs.float())
             k = F.normalize(key_vecs.float(), dim=-1)
             scale = self.log_temp.exp().clamp(max=100.0)
             logits = scale * (q @ k.T)
+            if target_labels is not None:
+                return F.cross_entropy(logits, target_labels.to(logits.device))
             labels = torch.arange(logits.size(0), device=logits.device)
             return 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels))
