@@ -177,14 +177,17 @@ class TokenMaxSimIndex:
         *,
         center_by_card_mean: bool = True,
         storage_dtype: np.dtype | type = np.float32,
+        torch_device: Optional[str] = None,
     ) -> None:
         self.center_by_card_mean = center_by_card_mean
         self.storage_dtype = np.dtype(storage_dtype)
+        self.torch_device = torch_device
         self._card_tokens: dict[str, np.ndarray] = {}
         self._dirty: bool = True
         self._card_ids: list[str] = []
         self._card_starts: Optional[np.ndarray] = None
         self._card_norm: Optional[np.ndarray] = None
+        self._card_norm_t = None
         self._mu_card: Optional[np.ndarray] = None
 
     def __len__(self) -> int:
@@ -228,6 +231,7 @@ class TokenMaxSimIndex:
             self._card_ids = []
             self._card_starts = None
             self._card_norm = None
+            self._card_norm_t = None
             self._mu_card = None
             self._dirty = False
             return
@@ -247,6 +251,11 @@ class TokenMaxSimIndex:
 
         normed = _l2_normalize_rows(packed)
         self._card_norm = normed.astype(self.storage_dtype, copy=False)
+        self._card_norm_t = None
+        if self.torch_device is not None:
+            import torch
+
+            self._card_norm_t = torch.from_numpy(self._card_norm).to(device=self.torch_device)
         starts = np.zeros(len(counts), dtype=np.int64)
         if len(counts) > 1:
             starts[1:] = np.cumsum(counts[:-1])
@@ -273,8 +282,23 @@ class TokenMaxSimIndex:
             q_arr = q_arr - self._mu_card
         q_norm = _l2_normalize_rows(q_arr)
 
-        if self._card_norm.dtype != np.float32:
-            tok_sim = (q_norm.astype(self._card_norm.dtype) @ self._card_norm.T).astype(np.float32)
+        if self._card_norm_t is not None:
+            import torch
+
+            with torch.no_grad():
+                q_t = torch.from_numpy(q_norm).to(
+                    device=self._card_norm_t.device, dtype=self._card_norm_t.dtype
+                )
+                tok_sim = torch.matmul(q_t, self._card_norm_t.T).float().cpu().numpy()
+        elif self._card_norm.dtype != np.float32:
+            # Never run NumPy float16 @ float16 (no BLAS kernel -> ~80x slower scalar loop!);
+            # cast chunks to float32 to invoke Accelerate/OpenBLAS sgemm while keeping fp16 RAM.
+            n_tok = self._card_norm.shape[0]
+            tok_sim = np.empty((q_norm.shape[0], n_tok), dtype=np.float32)
+            chunk = 32768
+            for s in range(0, n_tok, chunk):
+                e = min(n_tok, s + chunk)
+                tok_sim[:, s:e] = q_norm @ self._card_norm[s:e].astype(np.float32).T
         else:
             tok_sim = q_norm @ self._card_norm.T
         s_card = np.maximum.reduceat(tok_sim, self._card_starts, axis=1)  # (T_q, M_cards)

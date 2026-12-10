@@ -94,15 +94,22 @@ def _eval_maxsim_at_size(
     *,
     query_encode_ms: float,
     storage_dtype: np.dtype | type = np.float16,
+    torch_device: Optional[str] = None,
     top_k: int = 10,
 ) -> dict:
     """Build a TokenMaxSimIndex over `card_tokens` and measure accuracy, RAM, and search latency."""
     t_idx0 = time.perf_counter()
-    idx = TokenMaxSimIndex(center_by_card_mean=True, storage_dtype=storage_dtype)
+    idx = TokenMaxSimIndex(
+        center_by_card_mean=True,
+        storage_dtype=storage_dtype,
+        torch_device=torch_device,
+    )
     for cid, toks in card_tokens:
         idx.add_card(cid, toks)
     # Trigger packed rebuild inside index-build timer
     _ = idx.num_tokens
+    if torch_device:
+        _sync_device(torch_device)
     index_build_sec = time.perf_counter() - t_idx0
     ram_mb = idx.memory_bytes() / (1024 ** 2)
 
@@ -111,16 +118,21 @@ def _eval_maxsim_at_size(
     for q_tok in query_tokens:
         t0 = time.perf_counter()
         hits = idx.retrieve(q_tok, top_k=top_k, mode="sharp")
+        if torch_device:
+            _sync_device(torch_device)
         search_ms_list.append((time.perf_counter() - t0) * 1000.0)
         ranks.append([cid for cid, _ in hits])
 
     mean_search_ms = float(np.mean(search_ms_list))
     p95_search_ms = float(np.percentile(search_ms_list, 95))
     metrics = _bucket_breakdown(ranks, answerable_qas, gold_ids)
+    if torch_device:
+        del idx
+        empty_device_cache(torch_device)
     return {
         "metrics": metrics,
         "index_build_sec": round(index_build_sec, 4),
-        "index_tokens": idx.num_tokens,
+        "index_tokens": sum(int(t.shape[0]) for _, t in card_tokens),
         "index_ram_mb": round(ram_mb, 3),
         "search_only_ms_mean": round(mean_search_ms, 3),
         "search_only_ms_p95": round(p95_search_ms, 3),
@@ -634,6 +646,7 @@ def run_scaling_bench(
         plato_query_tokens = _project_student_queries_for_plato(student_query_tokens, pmap)
 
     # 4. Sweep across all target sizes M in sorted_sizes
+    maxsim_torch_dev = profile.device_type if profile.device_type in ("mps", "cuda") else None
     scaling_by_m: dict[str, dict] = {}
     for m in sorted_sizes:
         print(f"\n[Scaling] === Evaluating M = {m} cards ({m - n_base} distractors) ===")
@@ -666,6 +679,7 @@ def run_scaling_bench(
             gold_ids,
             query_encode_ms=student_query_encode_ms,
             storage_dtype=np.float16,
+            torch_device=maxsim_torch_dev,
             top_k=10,
         )
 
@@ -683,6 +697,7 @@ def run_scaling_bench(
                 gold_ids,
                 query_encode_ms=student_query_encode_ms,
                 storage_dtype=np.float16,
+                torch_device=maxsim_torch_dev,
                 top_k=10,
             )
             retrievers_m[f"plato_maxsim_l{eff_layer}"] = plato_ms_res
