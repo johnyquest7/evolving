@@ -211,6 +211,8 @@ def run_stage2_kvbank(
                 prefix_ids=prefix_ids,
             )
         bank.add_card(card, card_donor_views.get(card.card_id), kvs)
+    if inject_mode == "full_depth" and bank.has_shared_prefix:
+        bank.precompute_k1_caches(student_model, keep_on_device=False)
     index_sec = time.perf_counter() - t_index0
     print(f"[Gate 2] Indexed {len(bank)} cards in {index_sec:.1f}s ({index_sec / max(1, len(bank)) * 1000:.1f} ms/card)")
 

@@ -406,3 +406,27 @@ def test_shared_prefix_block_kv_bank_matches_in_context_rag():
         )
     gt_ans = tok.decode(gt_gen[0, gt_ids.shape[1] :], skip_special_tokens=True).strip()
     assert res["answer"] == gt_ans
+
+    # Verify precomputed K=1 cache + repeated calls produce identical output (zero in-place mutation!)
+    assert bank.precompute_k1_caches(model, keep_on_device=False) == 1
+    res_repeat = bank.answer_query(
+        model, tok, wrappers, question, top_k=1, max_new_tokens=5, use_refusal_gate=False, routed_override=[(card, 1.0)]
+    )
+    assert res_repeat["answer"] == gt_ans
+
+    # Verify max_new_tokens=1 direct forward fast path matches first generated token identically
+    res_1tok = bank.answer_query(
+        model, tok, wrappers, question, top_k=1, max_new_tokens=1, use_refusal_gate=False, routed_override=[(card, 1.0)]
+    )
+    gt_first = tok.decode(gt_gen[0, gt_ids.shape[1] : gt_ids.shape[1] + 1], skip_special_tokens=True).strip()
+    assert res_1tok["answer"] == gt_first
+
+    # Verify K=2 batched per-layer-type RoPE across sliding + full attention layers
+    card2 = MedicalCard("c1", "B1", "Nereus", "Nereus", "tradipitant", "2025-12-30", "k", "v", "Nereus 85 mg oral")
+    kvs2, _ = extract_card_kv_and_routing_tokens(
+        model, tok, card2.card_text, target_layers=[0, 1, 2, 3], routing_layer=3, prefix_ids=prefix_ids
+    )
+    bank.add_card(card2, None, kvs2)
+    cache_k2, total_len_k2 = bank.assemble_native_kv_cache(["c1", "c0"], model)
+    assert total_len_k2 == len(prefix_ids) + kvs[0][0].shape[1] + kvs2[0][0].shape[1]
+    assert cache_k2 is not None

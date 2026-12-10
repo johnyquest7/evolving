@@ -83,6 +83,25 @@ def build_shared_prompt_template(tokenizer) -> tuple[list[int], str]:
     return prefix_ids, rest_template
 
 
+def _try_pack_layer_kvs(
+    layer_kvs: dict[int, tuple[torch.Tensor, torch.Tensor]],
+    num_layers: Optional[int] = None,
+) -> Optional[torch.Tensor]:
+    """Pack uniform per-layer `(K, V)` dicts into one contiguous `(L, 2, n_kv, T, head_dim)` tensor."""
+    n = num_layers if num_layers is not None else len(layer_kvs)
+    if n <= 0:
+        return None
+    if any(i not in layer_kvs for i in range(n)):
+        return None
+    ref_shape = layer_kvs[0][0].shape
+    for i in range(n):
+        k, v = layer_kvs[i]
+        if k.shape != ref_shape or v.shape != ref_shape:
+            return None
+    pairs = [torch.stack((layer_kvs[i][0], layer_kvs[i][1]), dim=0) for i in range(n)]
+    return torch.stack(pairs, dim=0).contiguous()
+
+
 @dataclass
 class IndexedKVCard:
     card: MedicalCard
@@ -91,6 +110,11 @@ class IndexedKVCard:
     # Per-layer lossless pre-RoPE card KV tensors stored in bf16 on CPU: dict[layer_idx] = (K, V)
     # Each tensor shape: (num_kv_heads, card_seq_len, head_dim)
     layer_kvs: dict[int, tuple[torch.Tensor, torch.Tensor]]
+    # Packed contiguous (num_layers, 2, num_kv_heads, card_seq_len, head_dim) for 1-shot device transfer
+    packed_kv: Optional[torch.Tensor] = None
+    # Cached K=1 post-RoPE packed tensor at start_pos=len(prefix_ids) (zero online RoPE!)
+    packed_kv_k1_rotated: Optional[torch.Tensor] = None
+    packed_kv_k1_start_pos: Optional[int] = None
 
 
 def _tokenize_card_with_optional_prefix(
@@ -285,6 +309,17 @@ class PlatoRoutedKVBank:
         self._prefix_ids: Optional[list[int]] = None
         self._rest_template: Optional[str] = None
         self._prefix_kvs: Optional[dict[int, tuple[torch.Tensor, torch.Tensor]]] = None
+        # Packed GPU/MPS-resident prefix tensor + persistent RoPE/layer-group caches for sub-2ms stitching
+        self._prefix_packed_cpu: Optional[torch.Tensor] = None
+        self._prefix_packed_dev: Optional[torch.Tensor] = None
+        self._prefix_dev_key: Optional[tuple[torch.device, torch.dtype]] = None
+        self._rope_table_cache: dict[
+            tuple[Optional[str], int, torch.device, torch.dtype],
+            Optional[tuple[torch.Tensor, torch.Tensor]],
+        ] = {}
+        self._layer_type_groups: Optional[tuple[int, dict[Optional[str], list[int]]]] = None
+        self._stop_ids_cache: dict[int, object] = {}
+        self._tf_major: Optional[int] = None
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -317,6 +352,7 @@ class PlatoRoutedKVBank:
         """Precompute the shared `<bos><start_of_turn>user\n...Verified Medical Updates:\n\n` KV cache ONCE."""
         prefix_ids, rest_template = build_shared_prompt_template(student_tokenizer)
         device = next(student_model.parameters()).device
+        dtype = next(student_model.parameters()).dtype
         p_t = torch.tensor([prefix_ids], dtype=torch.long, device=device)
 
         ctx = active_kb_context(wrappers, None) if wrappers else active_kb_context({}, None)
@@ -333,6 +369,15 @@ class PlatoRoutedKVBank:
         self._prefix_ids = prefix_ids
         self._rest_template = rest_template
         self._prefix_kvs = prefix_kvs
+        self._prefix_packed_cpu = _try_pack_layer_kvs(prefix_kvs, num_layers=num_layers)
+        if self._prefix_packed_cpu is not None:
+            self._prefix_packed_dev = self._prefix_packed_cpu.to(device=device, dtype=dtype)
+            self._prefix_dev_key = (device, dtype)
+        else:
+            self._prefix_packed_dev = None
+            self._prefix_dev_key = None
+        self._rope_table_cache.clear()
+        self._layer_type_groups = None
         return prefix_ids
 
     def _rebuild_index(self) -> None:
@@ -374,10 +419,12 @@ class PlatoRoutedKVBank:
         else:
             z_r_norm = np.zeros((0, 1), dtype=np.float32)
 
+        packed = _try_pack_layer_kvs(layer_kvs)
         self._entries[card.card_id] = IndexedKVCard(
             card=card,
             platonic_keys=z_r_norm,
             layer_kvs=layer_kvs,
+            packed_kv=packed,
         )
         self._rebuild_index()
 
@@ -422,6 +469,147 @@ class PlatoRoutedKVBank:
         ranked = sorted(best_by_card.items(), key=lambda x: -x[1])[:top_k]
         return [(self._entries[cid].card, score) for cid, score in ranked]
 
+    def _get_layer_type_groups(
+        self, student_model: nn.Module, num_layers: int
+    ) -> dict[Optional[str], list[int]]:
+        if self._layer_type_groups is not None and self._layer_type_groups[0] == num_layers:
+            return self._layer_type_groups[1]
+        cfg = getattr(getattr(student_model, "config", None), "text_config", getattr(student_model, "config", None))
+        layer_types = getattr(cfg, "layer_types", None)
+        groups: dict[Optional[str], list[int]] = {}
+        for l_idx in range(num_layers):
+            lt = layer_types[l_idx] if (layer_types is not None and l_idx < len(layer_types)) else None
+            groups.setdefault(lt, []).append(l_idx)
+        self._layer_type_groups = (num_layers, groups)
+        return groups
+
+    def _get_cached_prefix_rope(
+        self,
+        student_model: nn.Module,
+        layer_idx: int,
+        layer_type: Optional[str],
+        needed_len: int,
+        start_pos: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """O(1) cached RoPE lookup for `[start_pos .. start_pos + needed_len - 1]`."""
+        cache_key = (layer_type, start_pos, device, dtype)
+        entry = self._rope_table_cache.get(cache_key, "__MISS__")
+        if entry == "__MISS__":
+            alloc_len = max(1024, needed_len)
+            rope = compute_prefix_rope(
+                student_model,
+                layer_idx,
+                alloc_len,
+                device=device,
+                dtype=dtype,
+                start_pos=start_pos,
+            )
+            if rope is not None:
+                rope = (rope[0].to(dtype=dtype), rope[1].to(dtype=dtype))
+            self._rope_table_cache[cache_key] = rope
+            entry = rope
+        elif entry is not None and entry[0].shape[-2] < needed_len:
+            alloc_len = max(needed_len * 2, entry[0].shape[-2] * 2)
+            rope = compute_prefix_rope(
+                student_model,
+                layer_idx,
+                alloc_len,
+                device=device,
+                dtype=dtype,
+                start_pos=start_pos,
+            )
+            if rope is not None:
+                rope = (rope[0].to(dtype=dtype), rope[1].to(dtype=dtype))
+            self._rope_table_cache[cache_key] = rope
+            entry = rope
+
+        if entry is None:
+            return None
+        cos, sin = entry
+        return cos[..., :needed_len, :], sin[..., :needed_len, :]
+
+    def _apply_batched_rope_to_packed(
+        self,
+        card_packed_dev: torch.Tensor,
+        student_model: nn.Module,
+        start_pos: int,
+    ) -> torch.Tensor:
+        """Apply exact per-layer-type RoPE to packed `(L, 2, n_kv, T, D)` keys in ~2 batched GPU ops."""
+        num_layers = card_packed_dev.shape[0]
+        seq_len = card_packed_dev.shape[3]
+        device = card_packed_dev.device
+        dtype = card_packed_dev.dtype
+        groups = self._get_layer_type_groups(student_model, num_layers)
+
+        out = card_packed_dev.clone()
+        keys = out[:, 0]  # (L, n_kv, T, D)
+        for lt, layer_idxs in groups.items():
+            rope = self._get_cached_prefix_rope(
+                student_model,
+                layer_idxs[0],
+                lt,
+                seq_len,
+                start_pos,
+                device,
+                dtype,
+            )
+            if rope is None:
+                continue
+            cos, sin = rope
+            if len(layer_idxs) == num_layers:
+                _, k_rot = _apply_rotary_pos_emb(keys, keys, cos, sin)
+                out[:, 0] = k_rot
+            else:
+                idx_t = torch.tensor(layer_idxs, dtype=torch.long, device=device)
+                k_sub = keys.index_select(0, idx_t)
+                _, k_rot = _apply_rotary_pos_emb(k_sub, k_sub, cos, sin)
+                out[:, 0].index_copy_(0, idx_t, k_rot)
+        return out
+
+    @torch.no_grad()
+    def precompute_k1_caches(
+        self,
+        student_model: nn.Module,
+        *,
+        keep_on_device: bool = False,
+    ) -> int:
+        """Pre-apply `start_pos = len(prefix_ids)` RoPE once per card for zero-RoPE K=1 stitching."""
+        assert self._prefix_ids is not None
+        p_len = len(self._prefix_ids)
+        device = next(student_model.parameters()).device
+        dtype = next(student_model.parameters()).dtype
+        num_layers = len(get_text_layers(student_model))
+        count = 0
+        for entry in self._entries.values():
+            if entry.packed_kv is None:
+                entry.packed_kv = _try_pack_layer_kvs(entry.layer_kvs, num_layers=num_layers)
+            if entry.packed_kv is None or entry.packed_kv.shape[0] != num_layers:
+                continue
+            rot_dev = self._apply_batched_rope_to_packed(
+                entry.packed_kv.to(device=device, dtype=dtype),
+                student_model,
+                start_pos=p_len,
+            )
+            entry.packed_kv_k1_rotated = rot_dev if keep_on_device else rot_dev.cpu()
+            entry.packed_kv_k1_start_pos = p_len
+            count += 1
+        return count
+
+    def _get_prefix_packed_device(
+        self, device: torch.device, dtype: torch.dtype, num_layers: int
+    ) -> Optional[torch.Tensor]:
+        assert self._prefix_kvs is not None
+        if self._prefix_packed_cpu is None:
+            self._prefix_packed_cpu = _try_pack_layer_kvs(self._prefix_kvs, num_layers=num_layers)
+        if self._prefix_packed_cpu is None or self._prefix_packed_cpu.shape[0] != num_layers:
+            return None
+        if self._prefix_packed_dev is None or self._prefix_dev_key != (device, dtype):
+            self._prefix_packed_dev = self._prefix_packed_cpu.to(device=device, dtype=dtype)
+            self._prefix_dev_key = (device, dtype)
+        return self._prefix_packed_dev
+
     def assemble_native_kv_cache(
         self,
         selected_card_ids: Sequence[str],
@@ -429,6 +617,8 @@ class PlatoRoutedKVBank:
     ) -> tuple[object, int]:
         """Assemble `[sys_prefix_KV | RoPE(card_1, P_sys..) | RoPE(card_2, ..)]` into a native HF DynamicCache.
 
+        Uses a GPU/MPS-resident packed shared prefix, 1-shot contiguous card tensor transfer,
+        zero-RoPE cached `K=1` fast path, and batched per-layer-type RoPE for `K > 1`.
         Gives machine-epsilon equivalence to in-context RAG for 1 card and exact Block-Attention
         (zero card<->card cross-attention, zero card prefill) for top-K cards!
         """
@@ -446,10 +636,56 @@ class PlatoRoutedKVBank:
         except TypeError:
             cache = DynamicCache()
 
+        # Vectorized fast path: resident packed prefix + 1-shot card copy + batched/cached RoPE!
+        prefix_dev = self._get_prefix_packed_device(device, dtype, num_layers)
+        if prefix_dev is not None:
+            if not valid_ids:
+                for l_idx in range(num_layers):
+                    cache.update(prefix_dev[l_idx, 0:1], prefix_dev[l_idx, 1:2], l_idx)
+                return cache, p_len
+
+            packed_list: list[Optional[torch.Tensor]] = []
+            for cid in valid_ids:
+                e = self._entries[cid]
+                if e.packed_kv is None:
+                    e.packed_kv = _try_pack_layer_kvs(e.layer_kvs, num_layers=num_layers)
+                packed_list.append(e.packed_kv)
+
+            if all(p is not None and p.shape[0] == num_layers for p in packed_list):
+                if len(valid_ids) == 1:
+                    e0 = self._entries[valid_ids[0]]
+                    if (
+                        e0.packed_kv_k1_rotated is not None
+                        and e0.packed_kv_k1_start_pos == p_len
+                    ):
+                        card_rot_dev = e0.packed_kv_k1_rotated
+                        if card_rot_dev.device != device or card_rot_dev.dtype != dtype:
+                            card_rot_dev = card_rot_dev.to(device=device, dtype=dtype)
+                    else:
+                        assert e0.packed_kv is not None
+                        card_dev = e0.packed_kv.to(device=device, dtype=dtype)
+                        card_rot_dev = self._apply_batched_rope_to_packed(
+                            card_dev, student_model, start_pos=p_len
+                        )
+                        # Cache rotated K=1 card on CPU so future queries skip RoPE completely
+                        e0.packed_kv_k1_rotated = card_rot_dev.cpu()
+                        e0.packed_kv_k1_start_pos = p_len
+                else:
+                    cat_cpu = torch.cat([p for p in packed_list if p is not None], dim=3)
+                    card_dev = cat_cpu.to(device=device, dtype=dtype)
+                    card_rot_dev = self._apply_batched_rope_to_packed(
+                        card_dev, student_model, start_pos=p_len
+                    )
+
+                combined = torch.cat([prefix_dev, card_rot_dev], dim=3)
+                total_len = int(combined.shape[3])
+                for l_idx in range(num_layers):
+                    cache.update(combined[l_idx, 0:1], combined[l_idx, 1:2], l_idx)
+                return cache, total_len
+
+        # Fallback path for non-uniform per-layer shapes
         cfg = getattr(getattr(student_model, "config", None), "text_config", getattr(student_model, "config", None))
         layer_types = getattr(cfg, "layer_types", None)
-        rope_cache: dict[tuple[Optional[str], int], Optional[tuple[torch.Tensor, torch.Tensor]]] = {}
-
         total_card_len = sum(self._entries[cid].layer_kvs[0][0].shape[1] for cid in valid_ids) if valid_ids else 0
 
         for l_idx in range(num_layers):
@@ -463,20 +699,12 @@ class PlatoRoutedKVBank:
                 cv_dev = cv.unsqueeze(0).to(device=device, dtype=dtype)
 
                 lt = layer_types[l_idx] if (layer_types is not None and l_idx < len(layer_types)) else None
-                cache_key = (lt, total_card_len)
-                if cache_key not in rope_cache:
-                    rope_cache[cache_key] = compute_prefix_rope(
-                        student_model,
-                        l_idx,
-                        total_card_len,
-                        device=device,
-                        dtype=dtype,
-                        start_pos=p_len,
-                    )
-                rope = rope_cache[cache_key]
+                rope = self._get_cached_prefix_rope(
+                    student_model, l_idx, lt, total_card_len, p_len, device, dtype
+                )
                 if rope is not None:
                     cos, sin = rope
-                    _, ck_dev = _apply_rotary_pos_emb(ck_dev, ck_dev, cos.to(dtype), sin.to(dtype))
+                    _, ck_dev = _apply_rotary_pos_emb(ck_dev, ck_dev, cos, sin)
 
                 k_all = torch.cat([sys_k, ck_dev], dim=2)
                 v_all = torch.cat([sys_v, cv_dev], dim=2)
@@ -591,7 +819,10 @@ class PlatoRoutedKVBank:
             }
 
         selected_ids = [c.card_id for c, _ in routed]
-        stop_ids = get_stop_token_ids(student_model, student_tokenizer)
+        tok_key = hash((id(student_model), id(student_tokenizer)))
+        if tok_key not in self._stop_ids_cache:
+            self._stop_ids_cache[tok_key] = get_stop_token_ids(student_model, student_tokenizer)
+        stop_ids = self._stop_ids_cache[tok_key]
         num_layers = len(get_text_layers(student_model))
 
         # Primary fast path: Shared-Prefix Positive-RoPE Block-Attention KV-Bank (zero card prefill!)
@@ -605,21 +836,31 @@ class PlatoRoutedKVBank:
                 device=device,
             )
             full_mask = torch.ones((1, prefix_total_len + q_ids.shape[1]), dtype=torch.long, device=device)
-            import transformers as _tf
+            if self._tf_major is None:
+                import transformers as _tf
 
-            tf_major = int(str(getattr(_tf, "__version__", "4")).split(".")[0])
-            cache_kw = {"cache": assembled_cache} if tf_major >= 5 else {"past_key_values": assembled_cache}
+                self._tf_major = int(str(getattr(_tf, "__version__", "4")).split(".")[0])
+            cache_kw = {"cache": assembled_cache} if self._tf_major >= 5 else {"past_key_values": assembled_cache}
             with active_kb_context(wrappers, None):
-                gen = student_model.generate(
-                    input_ids=q_ids,
-                    attention_mask=full_mask,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=False,
-                    pad_token_id=student_tokenizer.pad_token_id,
-                    eos_token_id=stop_ids,
-                    **cache_kw,
-                )
-            new_tokens = gen[0, q_ids.shape[1] :]
+                if max_new_tokens == 1:
+                    out = student_model(
+                        input_ids=q_ids,
+                        attention_mask=full_mask,
+                        past_key_values=assembled_cache,
+                        use_cache=True,
+                    )
+                    new_tokens = out.logits[0, -1, :].argmax(dim=-1, keepdim=True)
+                else:
+                    gen = student_model.generate(
+                        input_ids=q_ids,
+                        attention_mask=full_mask,
+                        max_new_tokens=max_new_tokens,
+                        do_sample=False,
+                        pad_token_id=student_tokenizer.pad_token_id,
+                        eos_token_id=stop_ids,
+                        **cache_kw,
+                    )
+                    new_tokens = gen[0, q_ids.shape[1] :]
             answer = student_tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
             return {
                 "answer": answer,

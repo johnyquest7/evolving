@@ -347,6 +347,7 @@ def _profile_ttft_rag_vs_kvbank(
             prefix_ids=prefix_ids,
         )
         bank.add_card(c, None, kvs)
+    bank.precompute_k1_caches(student_model, keep_on_device=False)
     _sync_device(device_type)
     kv_index_ms = (time.perf_counter() - t_idx0) * 1000.0 / max(1, len(needed_cards))
 
@@ -357,9 +358,10 @@ def _profile_ttft_rag_vs_kvbank(
     )
 
     device = next(student_model.parameters()).device
-    stop_ids = get_stop_token_ids(student_model, student_tok)
+    assert bank._rest_template is not None
 
     rag_k1_ms, rag_k3_ms, kv_k1_ms, kv_k3_ms = [], [], [], []
+    kv_k1_stitch_ms, kv_k3_stitch_ms = [], []
     all_needed_list = list(needed_cards.values())
 
     for i, qa in enumerate(sample_qas):
@@ -368,75 +370,87 @@ def _profile_ttft_rag_vs_kvbank(
         k1_cards = [gold]
         k3_cards = others + [gold]
 
-        # Arm 1 RAG K=1 TTFT
+        # Pre-tokenize identically outside the forward TTFT timer for both RAG and KV-Bank
         enc1 = encode_chat_prompt(student_tok, format_rag_prompt(qa.question, k1_cards), device=device)
+        enc3 = encode_chat_prompt(student_tok, format_rag_prompt(qa.question, k3_cards), device=device)
+        suffix_str = bank._rest_template.replace("<<<PLATO_KB_QUESTION>>>", qa.question)
+        q_ids = torch.tensor(
+            [student_tok.encode(suffix_str, add_special_tokens=False)],
+            dtype=torch.long,
+            device=device,
+        )
+
+        # Arm 1 RAG K=1 TTFT (full prompt prefill -> first token logits)
         _sync_device(device_type)
         t0 = time.perf_counter()
         with active_kb_context(wrappers, None):
-            student_model.generate(
+            out = student_model(
                 input_ids=enc1["input_ids"],
                 attention_mask=enc1["attention_mask"],
-                max_new_tokens=1,
-                do_sample=False,
-                pad_token_id=student_tok.pad_token_id,
-                eos_token_id=stop_ids,
+                use_cache=True,
             )
+            _ = out.logits[0, -1, :].argmax(dim=-1)
         _sync_device(device_type)
         dt_rag1 = (time.perf_counter() - t0) * 1000.0
 
-        # Arm 1 RAG K=3 TTFT
-        enc3 = encode_chat_prompt(student_tok, format_rag_prompt(qa.question, k3_cards), device=device)
+        # Arm 1 RAG K=3 TTFT (full 3-card prompt prefill -> first token logits)
         _sync_device(device_type)
         t0 = time.perf_counter()
         with active_kb_context(wrappers, None):
-            student_model.generate(
+            out = student_model(
                 input_ids=enc3["input_ids"],
                 attention_mask=enc3["attention_mask"],
-                max_new_tokens=1,
-                do_sample=False,
-                pad_token_id=student_tok.pad_token_id,
-                eos_token_id=stop_ids,
+                use_cache=True,
             )
+            _ = out.logits[0, -1, :].argmax(dim=-1)
         _sync_device(device_type)
         dt_rag3 = (time.perf_counter() - t0) * 1000.0
 
-        # Arm 6 KV-Bank K=1 TTFT
+        # Arm 6 KV-Bank K=1 TTFT (1-shot cache stitch + question-suffix prefill -> first token logits)
         _sync_device(device_type)
         t0 = time.perf_counter()
-        bank.answer_query(
-            student_model,
-            student_tok,
-            wrappers,
-            qa.question,
-            top_k=1,
-            max_new_tokens=1,
-            use_refusal_gate=False,
-            routed_override=[(gold, 1.0)],
-        )
+        cache1, p_len1 = bank.assemble_native_kv_cache([gold.card_id], student_model)
+        _sync_device(device_type)
+        t_st1 = time.perf_counter()
+        mask1 = torch.ones((1, p_len1 + q_ids.shape[1]), dtype=torch.long, device=device)
+        with active_kb_context(wrappers, None):
+            out = student_model(
+                input_ids=q_ids,
+                attention_mask=mask1,
+                past_key_values=cache1,
+                use_cache=True,
+            )
+            _ = out.logits[0, -1, :].argmax(dim=-1)
         _sync_device(device_type)
         dt_kv1 = (time.perf_counter() - t0) * 1000.0
+        dt_st1 = (t_st1 - t0) * 1000.0
 
-        # Arm 6 KV-Bank K=3 TTFT
+        # Arm 6 KV-Bank K=3 TTFT (batched-RoPE cache stitch + question-suffix prefill -> first token logits)
         _sync_device(device_type)
         t0 = time.perf_counter()
-        bank.answer_query(
-            student_model,
-            student_tok,
-            wrappers,
-            qa.question,
-            top_k=3,
-            max_new_tokens=1,
-            use_refusal_gate=False,
-            routed_override=[(c, 1.0) for c in k3_cards],
-        )
+        cache3, p_len3 = bank.assemble_native_kv_cache([c.card_id for c in k3_cards], student_model)
+        _sync_device(device_type)
+        t_st3 = time.perf_counter()
+        mask3 = torch.ones((1, p_len3 + q_ids.shape[1]), dtype=torch.long, device=device)
+        with active_kb_context(wrappers, None):
+            out = student_model(
+                input_ids=q_ids,
+                attention_mask=mask3,
+                past_key_values=cache3,
+                use_cache=True,
+            )
+            _ = out.logits[0, -1, :].argmax(dim=-1)
         _sync_device(device_type)
         dt_kv3 = (time.perf_counter() - t0) * 1000.0
+        dt_st3 = (t_st3 - t0) * 1000.0
 
         if i >= n_warmup:
             rag_k1_ms.append(dt_rag1)
             rag_k3_ms.append(dt_rag3)
             kv_k1_ms.append(dt_kv1)
             kv_k3_ms.append(dt_kv3)
+            kv_k1_stitch_ms.append(dt_st1)
+            kv_k3_stitch_ms.append(dt_st3)
 
     return {
         "n_measured_queries": len(rag_k3_ms),
@@ -445,7 +459,9 @@ def _profile_ttft_rag_vs_kvbank(
         "arm1_rag_k1_ttft_ms_mean": round(float(np.mean(rag_k1_ms)), 2) if rag_k1_ms else None,
         "arm1_rag_k3_ttft_ms_mean": round(float(np.mean(rag_k3_ms)), 2) if rag_k3_ms else None,
         "arm6_kvbank_k1_ttft_ms_mean": round(float(np.mean(kv_k1_ms)), 2) if kv_k1_ms else None,
+        "arm6_kvbank_k1_stitch_ms_mean": round(float(np.mean(kv_k1_stitch_ms)), 2) if kv_k1_stitch_ms else None,
         "arm6_kvbank_k3_ttft_ms_mean": round(float(np.mean(kv_k3_ms)), 2) if kv_k3_ms else None,
+        "arm6_kvbank_k3_stitch_ms_mean": round(float(np.mean(kv_k3_stitch_ms)), 2) if kv_k3_stitch_ms else None,
         "speedup_kvbank_k1_vs_rag_k3": (
             round(float(np.mean(rag_k3_ms) / max(1e-6, np.mean(kv_k1_ms))), 2)
             if rag_k3_ms and kv_k1_ms

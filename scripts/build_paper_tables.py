@@ -263,13 +263,17 @@ def render_scaling_markdown(sc: Optional[dict[str, Any]]) -> str:
             )
     ttft = sc.get("ttft_profile")
     if ttft:
+        st1 = ttft.get("arm6_kvbank_k1_stitch_ms_mean")
+        st3 = ttft.get("arm6_kvbank_k3_stitch_ms_mean")
+        st1_note = f" (cache stitch: `{st1} ms`)" if st1 is not None else ""
+        st3_note = f" (cache stitch: `{st3} ms`)" if st3 is not None else ""
         lines.extend(
             [
                 "",
                 "**TTFT Latency Profile (Arm 1 Hybrid RAG vs. Arm 6 Shared-Prefix KV-Bank):**",
                 f"- Arm 1 RAG (K=1): `{ttft.get('arm1_rag_k1_ttft_ms_mean')} ms` | Arm 1 RAG (K=3): `{ttft.get('arm1_rag_k3_ttft_ms_mean')} ms`",
-                f"- Arm 6 KV-Bank (K=1): `{ttft.get('arm6_kvbank_k1_ttft_ms_mean')} ms` (**{ttft.get('speedup_kvbank_k1_vs_rag_k3')}×** vs RAG K=3)",
-                f"- Arm 6 KV-Bank (K=3): `{ttft.get('arm6_kvbank_k3_ttft_ms_mean')} ms` (**{ttft.get('speedup_kvbank_k3_vs_rag_k3')}×** vs RAG K=3)",
+                f"- Arm 6 KV-Bank (K=1): `{ttft.get('arm6_kvbank_k1_ttft_ms_mean')} ms`{st1_note} (**{ttft.get('speedup_kvbank_k1_vs_rag_k3')}×** vs RAG K=3)",
+                f"- Arm 6 KV-Bank (K=3): `{ttft.get('arm6_kvbank_k3_ttft_ms_mean')} ms`{st3_note} (**{ttft.get('speedup_kvbank_k3_vs_rag_k3')}×** vs RAG K=3)",
                 f"- KV-Bank footprint: `{ttft.get('kv_bank_mb_per_card')} MB/card` (`{ttft.get('kv_index_ms_per_card')} ms/card` index time)",
             ]
         )
