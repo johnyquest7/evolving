@@ -571,6 +571,7 @@ class PlatoRoutedKVBank:
         student_model: nn.Module,
         *,
         keep_on_device: bool = False,
+        card_ids: Optional[Sequence[str]] = None,
     ) -> int:
         """Pre-apply `start_pos = len(prefix_ids)` RoPE once per card for zero-RoPE K=1 stitching."""
         assert self._prefix_ids is not None
@@ -578,8 +579,13 @@ class PlatoRoutedKVBank:
         device = next(student_model.parameters()).device
         dtype = next(student_model.parameters()).dtype
         num_layers = len(get_text_layers(student_model))
+        entries = (
+            [self._entries[cid] for cid in card_ids if cid in self._entries]
+            if card_ids is not None
+            else list(self._entries.values())
+        )
         count = 0
-        for entry in self._entries.values():
+        for entry in entries:
             if entry.packed_kv is None:
                 entry.packed_kv = _try_pack_layer_kvs(entry.layer_kvs, num_layers=num_layers)
             if entry.packed_kv is None or entry.packed_kv.shape[0] != num_layers:
