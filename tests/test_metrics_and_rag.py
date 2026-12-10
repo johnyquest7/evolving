@@ -188,3 +188,32 @@ def test_bos_sink_excluded_from_mean_pooling_and_calibration_corpus():
     assert res["tokens"][0].shape == (3, 8)
     assert res["norm_stats"][0]["bos_norm_median"] > 100000.0
     assert res["norm_stats"][0]["non_bos_norm_median"] < 5.0
+
+
+def test_b1_mechanism_exact_molecular_target_and_prompt_parity():
+    from plato_kblam.kv_bank import KV_BANK_SYSTEM_INSTRUCTION
+    from plato_kblam.rag_baseline import GROUNDED_SYSTEM_INSTRUCTION
+
+    # Arm 1 RAG and Arm 6 KV-Bank must always share the exact same grounded system instruction
+    assert KV_BANK_SYSTEM_INSTRUCTION == GROUNDED_SYSTEM_INSTRUCTION
+    assert "every part of the question completely" in GROUNDED_SYSTEM_INSTRUCTION
+
+    qa_moa = ClinicalQA(
+        qa_id="b1_moa_fda_2025_40",
+        bucket="B1_mechanism",
+        question="What is the pharmacological mechanism of action of Lerochol (lerodalcibep-liga)?",
+        expected_answer="Lerodalcibep-liga binds PCSK9 with picomolar affinity.",
+        accepted_keywords=["pcsk9", "ldlr", "low-density", "lipoprotein"],
+    )
+    # Exact alphanumeric molecular target hit (PCSK9) passes even as a concise 1-sentence answer
+    s_good = score_single_qa(qa_moa, "Lerodalcibep-liga binds to PCSK9 with picomolar affinity.")
+    assert s_good["correct"] is True
+    assert s_good["fact_hit"] is True
+
+    # Single generic word without a specific alphanumeric target still requires >= 2 keywords
+    s_generic = score_single_qa(qa_moa, "It affects lipoprotein metabolism.")
+    assert s_generic["correct"] is False
+
+    # Refusal still fails even if it mentions the target
+    s_refusal = score_single_qa(qa_moa, "I do not have verified information about PCSK9 in my knowledge base.")
+    assert s_refusal["correct"] is False

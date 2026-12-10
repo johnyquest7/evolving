@@ -64,7 +64,9 @@ ArmType = Literal["lora", "classic_kblam", "plato_kblam_1", "plato_kblam_4"]
 
 def _format_qa_pair(question: str, answer: str) -> tuple[str, str]:
     user_prompt = (
-        "You are a clinical pharmacology assistant. Answer concisely and preserve exact dosages.\n\n"
+        "You are a clinical pharmacology assistant. Answer every part of the question completely "
+        "and concisely in 1-2 sentences, preserving exact drug names, active ingredients, "
+        "indications, dosages, and schedules.\n\n"
         f"Question: {question}"
     )
     return user_prompt, answer

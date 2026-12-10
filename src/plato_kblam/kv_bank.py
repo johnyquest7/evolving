@@ -46,15 +46,12 @@ from plato_kblam.rectangular_attention import (
     compute_prefix_rope,
 )
 
+from plato_kblam.rag_baseline import GROUNDED_SYSTEM_INSTRUCTION
+
 _CARD_SLOT = "<<<PLATO_KB_CARDS>>>"
 _QUESTION_SLOT = "<<<PLATO_KB_QUESTION>>>"
 
-KV_BANK_SYSTEM_INSTRUCTION = (
-    "You are a clinical pharmacology assistant. Answer the question concisely using ONLY "
-    "the verified medical updates below. Preserve exact drug names, dosages, and schedules. "
-    "Only if the asked medication or answer is completely absent from the updates below, "
-    "reply exactly: 'I do not have verified information about this medication in my knowledge base.'"
-)
+KV_BANK_SYSTEM_INSTRUCTION = GROUNDED_SYSTEM_INSTRUCTION
 
 
 def _get_cache_layer_kv(cache, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:

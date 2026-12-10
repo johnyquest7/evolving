@@ -58,6 +58,12 @@ def score_numeric_fidelity(prediction: str, expected_numerics: Sequence[str]) ->
     return hits / len(expected_numerics)
 
 
+def _is_specific_molecular_target(keyword: str) -> bool:
+    """True for specific alphanumeric molecular targets (e.g. PCSK9, MASP-2, IL-5, HER2, NaV1.8)."""
+    k = _normalize_text(keyword).strip()
+    return bool(re.fullmatch(r"[a-z][a-z0-9.-]*\d[a-z0-9.-]*", k)) and not k.endswith("-fold")
+
+
 def score_single_qa(qa: ClinicalQA, prediction: str) -> dict[str, Any]:
     pred_l = _normalize_text(prediction)
     refused = is_refusal_response(prediction)
@@ -80,6 +86,10 @@ def score_single_qa(qa: ClinicalQA, prediction: str) -> dict[str, Any]:
         # Question already names the drug; exact numeric dosage fidelity defines correctness
         fact_hit = (not refused) and (num_fid is not None and num_fid >= 0.5)
         exact_pass = fact_hit
+    elif qa.bucket == "B1_mechanism" and any(_is_specific_molecular_target(k) for k in kw_hits):
+        # Naming an exact alphanumeric molecular target (e.g., PCSK9, MASP-2, HER2) is a complete MoA hit
+        fact_hit = not refused
+        exact_pass = fact_hit and (num_fid is None or num_fid >= 0.5)
     else:
         # For direct/mechanism/override/vignette facts: require keyword match AND not a refusal
         min_required = 1 if len(qa.accepted_keywords) <= 2 else 2

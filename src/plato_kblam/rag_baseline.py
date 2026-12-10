@@ -86,14 +86,20 @@ class HybridRAGRetriever:
         return [(self.card_by_id[cid], score) for cid, score in ranked]
 
 
+GROUNDED_SYSTEM_INSTRUCTION = (
+    "You are a clinical pharmacology assistant. Answer every part of the question completely "
+    "and concisely in 1-2 sentences using ONLY the verified medical updates below. "
+    "Preserve exact drug names, active ingredients, indications, dosages, and schedules. "
+    "Only if the asked medication or answer is completely absent from the updates below, "
+    "reply exactly: 'I do not have verified information about this medication in my knowledge base.'"
+)
+
+
 def format_rag_prompt(question: str, retrieved_cards: Sequence[MedicalCard]) -> str:
     """Standard grounded clinical RAG prompt with explicit refusal instruction."""
     ctx = "\n\n".join(c.card_text for c in retrieved_cards)
     return (
-        "You are a clinical pharmacology assistant. Answer the question concisely using ONLY "
-        "the verified medical updates below. Preserve exact drug names, dosages, and schedules. "
-        "Only if the asked medication or answer is completely absent from the updates below, "
-        "reply exactly: 'I do not have verified information about this medication in my knowledge base.'\n\n"
+        f"{GROUNDED_SYSTEM_INSTRUCTION}\n\n"
         f"Verified Medical Updates:\n{ctx}\n\n"
         f"Question: {question}"
     )

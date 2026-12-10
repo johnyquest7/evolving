@@ -132,7 +132,9 @@ def run_stage0(
     for qa in tqdm(qas, desc="Stage 0 (Arm 0 Zero-Shot & Arm 1 Hybrid RAG)"):
         # Arm 0: Zero-Shot
         p0 = (
-            "You are a clinical pharmacology assistant. Answer concisely and preserve exact dosages. "
+            "You are a clinical pharmacology assistant. Answer every part of the question completely "
+            "and concisely in 1-2 sentences, preserving exact drug names, active ingredients, "
+            "indications, dosages, and schedules. "
             "If you do not have verified knowledge of this medication, reply exactly: "
             "'I do not have verified information about this medication in my knowledge base.'\n\n"
             f"Question: {qa.question}"
