@@ -55,11 +55,11 @@ def _extract_arm_row(
     latency_sec: Optional[float] = None,
 ) -> dict[str, Any]:
     buckets = metrics.get("by_bucket", {})
-    b1_direct = buckets.get("B1_direct", {}).get("fact_accuracy")
-    b1_dosing = buckets.get("B1_dosing", {}).get("fact_accuracy")
-    b1_mech = buckets.get("B1_mechanism", {}).get("fact_accuracy")
-    b2 = buckets.get("B2_override", {}).get("fact_accuracy")
-    b3 = buckets.get("B3_vignette", {}).get("fact_accuracy")
+    b1_direct = buckets.get("B1_direct", {}).get("accuracy")
+    b1_dosing = buckets.get("B1_dosing", {}).get("accuracy")
+    b1_mech = buckets.get("B1_mechanism", {}).get("accuracy")
+    b2 = buckets.get("B2_override", {}).get("accuracy")
+    b3 = buckets.get("B3_vignette", {}).get("accuracy")
 
     forgetting_drop: Optional[float] = None
     if baseline_anchor_acc is not None and anchor_after is not None:
@@ -67,8 +67,8 @@ def _extract_arm_row(
 
     return {
         "arm": label,
-        "overall_acc": metrics.get("overall_answerable_accuracy"),
-        "dose_acc": metrics.get("exact_numeric_dosage_accuracy"),
+        "overall_acc": metrics.get("answerable_accuracy"),
+        "dose_acc": metrics.get("exact_numeric_fidelity"),
         "b1_direct": b1_direct,
         "b1_dosing": b1_dosing,
         "b1_mech": b1_mech,

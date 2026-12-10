@@ -29,7 +29,7 @@ python -m plato_kblam.stage2_kvbank_eval \
     --output-dir results/stage2_kvbank
 
 python -m plato_kblam.stage2_kvbank_eval \
-    --router plato_maxsim --inject-mode full_depth --top-k 3 --adaptive-ratio 1.5 \
+    --router plato_maxsim --inject-mode full_depth --top-k 1 \
     --output-dir results/stage2_kvbank
 
 echo ""

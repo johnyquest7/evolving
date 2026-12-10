@@ -230,23 +230,23 @@ def test_build_paper_tables_script_end_to_end(tmp_path: Path):
     (res_dir / "stage4_portability").mkdir(parents=True)
 
     dummy_metrics = {
-        "overall_answerable_accuracy": 0.81,
-        "exact_numeric_dosage_accuracy": 0.90,
+        "answerable_accuracy": 0.81,
+        "exact_numeric_fidelity": 0.90,
         "refusal_f1": 0.64,
         "by_bucket": {
-            "B1_direct": {"fact_accuracy": 0.85},
-            "B1_dosing": {"fact_accuracy": 0.92},
-            "B1_mechanism": {"fact_accuracy": 0.78},
-            "B2_override": {"fact_accuracy": 0.95},
-            "B3_vignette": {"fact_accuracy": 0.60},
+            "B1_direct": {"accuracy": 0.85},
+            "B1_dosing": {"accuracy": 0.92},
+            "B1_mechanism": {"accuracy": 0.78},
+            "B2_override": {"accuracy": 0.95},
+            "B3_vignette": {"accuracy": 0.60},
         },
     }
     (res_dir / "stage0_baseline" / "stage0_summary.json").write_text(
         json.dumps(
             {
                 "established_anchor_baseline_acc": 0.619,
-                "arm0_zeroshot": {**dummy_metrics, "overall_answerable_accuracy": 0.011, "mean_latency_sec": 0.20},
-                "arm1_hybrid_rag": {**dummy_metrics, "overall_answerable_accuracy": 0.675, "top_k": 3, "mean_latency_sec": 0.26},
+                "arm0_zeroshot": {**dummy_metrics, "answerable_accuracy": 0.011, "mean_latency_sec": 0.20},
+                "arm1_hybrid_rag": {**dummy_metrics, "answerable_accuracy": 0.675, "top_k": 3, "mean_latency_sec": 0.26},
             }
         ),
         encoding="utf-8",
