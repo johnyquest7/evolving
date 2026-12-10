@@ -397,7 +397,7 @@ class EvolvingChatEngine:
             }
 
 
-CHAT_HTML = """<!doctype html>
+CHAT_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
@@ -505,6 +505,7 @@ CHAT_HTML = """<!doctype html>
     .btn-danger { background: var(--danger-soft); color: #fda4af; border: 1px solid rgba(244,63,94,0.35); padding: 4px 8px; font-size: 11px; }
     .btn-danger:hover { background: rgba(244,63,94,0.25); }
     .toast { font-size: 12px; color: #6ee7b7; min-height: 16px; }
+    .toast.error { color: #fda4af; }
 
     .kb-list {
       display: flex; flex-direction: column; gap: 6px;
@@ -689,9 +690,22 @@ CHAT_HTML = """<!doctype html>
 
     async function fetchJSON(url, opts = {}) {
       const res = await fetch(url, opts);
-      const data = await res.json();
+      const raw = await res.text();
+      let data = {};
+      try {
+        data = raw ? JSON.parse(raw) : {};
+      } catch (_e) {
+        if (!res.ok) throw new Error(raw.slice(0, 160) || `HTTP ${res.status}`);
+        throw new Error(`Invalid JSON response from ${url}`);
+      }
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
+    }
+
+    function setToast(msg, isError = false) {
+      const t = el("inject-toast");
+      t.textContent = msg;
+      t.classList.toggle("error", Boolean(isError));
     }
 
     async function loadStatus() {
@@ -739,11 +753,15 @@ CHAT_HTML = """<!doctype html>
     }
 
     async function deleteCard(cardId, label) {
-      const res = await fetchJSON(`/api/cards/${encodeURIComponent(cardId)}`, { method: "DELETE" });
-      if (res.deleted) {
-        updateCardCount(res.active_cards);
-        el("inject-toast").textContent = `Deleted "${label || cardId}" instantly (hot-swap unlearning).`;
-        loadCards(el("kb-search").value);
+      try {
+        const res = await fetchJSON(`/api/cards/${encodeURIComponent(cardId)}`, { method: "DELETE" });
+        if (res.deleted) {
+          updateCardCount(res.active_cards);
+          setToast(`Deleted "${label || cardId}" instantly (hot-swap unlearning).`, false);
+          loadCards(el("kb-search").value);
+        }
+      } catch (err) {
+        setToast(`Delete error: ${err.message}`, true);
       }
     }
 
@@ -751,11 +769,11 @@ CHAT_HTML = """<!doctype html>
       const name = el("new-entity").value.trim();
       const text = el("new-text").value.trim();
       if (!name || !text) {
-        el("inject-toast").textContent = "Enter both a name and clinical update text.";
+        setToast("Enter both a name and clinical update text.", true);
         return;
       }
       el("inject-btn").disabled = true;
-      el("inject-toast").textContent = "Encoding KV block…";
+      setToast("Encoding KV block…", false);
       try {
         const res = await fetchJSON("/api/cards", {
           method: "POST",
@@ -763,12 +781,12 @@ CHAT_HTML = """<!doctype html>
           body: JSON.stringify({ entity_name: name, card_text: text, bucket: "custom" }),
         });
         updateCardCount(res.active_cards);
-        el("inject-toast").textContent = `Indexed "${name}" in ${res.index_ms} ms! Ask about it now.`;
+        setToast(`Indexed "${name}" in ${res.index_ms} ms! Ask about it now.`, false);
         el("new-entity").value = "";
         el("new-text").value = "";
         loadCards(el("kb-search").value);
       } catch (err) {
-        el("inject-toast").textContent = `Error: ${err.message}`;
+        setToast(`Error: ${err.message}`, true);
       } finally {
         el("inject-btn").disabled = false;
       }
@@ -790,7 +808,7 @@ CHAT_HTML = """<!doctype html>
             <div class="route-card-text">${esc(rc.card_text)}</div>
             <div class="cand-row">
               <div style="display:flex;gap:5px;flex-wrap:wrap;">${cands}</div>
-              <button class="btn btn-danger" onclick="deleteCard('${esc(rc.card_id)}', '${esc(rc.entity_name)}')">Delete card &amp; test unlearning</button>
+              <button class="btn btn-danger" data-delete-card-id="${esc(rc.card_id)}" data-delete-label="${esc(rc.entity_name)}">Delete card &amp; test unlearning</button>
             </div>
           </details>
         `;
@@ -868,6 +886,13 @@ CHAT_HTML = """<!doctype html>
       }
     }
 
+    el("chat-stream").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-delete-card-id]");
+      if (btn) {
+        deleteCard(btn.getAttribute("data-delete-card-id"), btn.getAttribute("data-delete-label"));
+      }
+    });
+
     el("send-btn").onclick = sendPrompt;
     el("prompt-input").addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) {
@@ -879,17 +904,22 @@ CHAT_HTML = """<!doctype html>
     el("inject-btn").onclick = injectCard;
     el("prefill-demo-btn").onclick = () => {
       el("new-entity").value = "CardioNova (novacardib)";
-      el("new-text").value =
-        "[FDA Novel Drug Approval | 2026-12-01]\n" +
-        "Drug: CardioNova (novacardib).\n" +
-        "Approved Indication: Oral therapy for refractory paroxysmal atrial flutter in adults.\n" +
-        "Recommended Dosage: 45 mg orally twice daily with meals; reduce to 30 mg twice daily if eGFR < 45 mL/min.\n" +
-        "Mechanism of Action: Selective ultrarapid delayed rectifier potassium channel (Kv1.5) blocker.";
+      el("new-text").value = [
+        "[FDA Novel Drug Approval | 2026-12-01]",
+        "Drug: CardioNova (novacardib).",
+        "Approved Indication: Oral therapy for refractory paroxysmal atrial flutter in adults.",
+        "Recommended Dosage: 45 mg orally twice daily with meals; reduce to 30 mg twice daily if eGFR < 45 mL/min.",
+        "Mechanism of Action: Selective ultrarapid delayed rectifier potassium channel (Kv1.5) blocker."
+      ].join("\n");
       el("prompt-input").value = "What is the recommended dosage and mechanism of action of CardioNova?";
     };
     el("kb-search").addEventListener("input", (e) => loadCards(e.target.value));
 
-    loadStatus().then(() => loadCards());
+    loadStatus()
+      .then(() => loadCards())
+      .catch((err) => {
+        el("pill-model").textContent = `Connection error: ${err.message}`;
+      });
   </script>
 </body>
 </html>
@@ -929,6 +959,10 @@ def make_chat_handler(engine: Any):
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path in ("/", "/index.html"):
                 self._send_html(CHAT_HTML)
+                return
+            if parsed.path == "/favicon.ico":
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.end_headers()
                 return
             if parsed.path == "/api/status":
                 self._send_json(engine.get_status())

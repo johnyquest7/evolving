@@ -157,3 +157,22 @@ def test_chat_http_server_full_lifecycle():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_chat_html_javascript_syntax_valid(tmp_path):
+    import re
+    import shutil
+    import subprocess
+
+    from plato_kblam.chat_app import CHAT_HTML
+
+    m = re.search(r"<script>(.*)</script>", CHAT_HTML, re.S)
+    assert m is not None
+    js_code = m.group(1)
+    # Catch accidental literal newlines inside JS double-quoted strings even if node is absent
+    assert '.join("\\n")' in js_code
+    if shutil.which("node"):
+        js_file = tmp_path / "chat_ui.js"
+        js_file.write_text(js_code, encoding="utf-8")
+        res = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True)
+        assert res.returncode == 0, f"JS syntax error: {res.stderr}"
