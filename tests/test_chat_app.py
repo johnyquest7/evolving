@@ -27,11 +27,18 @@ class _MockChatEngine:
 
     def get_status(self):
         return {
+            "state": "ready",
+            "status_message": "Ready",
+            "error_detail": None,
+            "indexed_cards": len(self.cards),
+            "total_cards": len(self.cards),
             "student_id": "google/gemma-3-1b-it",
             "hardware": "Mock CPU",
             "dtype": "torch.bfloat16",
             "routing_layer": 20,
             "active_cards": len(self.cards),
+            "custom_cards": sum(1 for k in self.cards if k.startswith("custom_")),
+            "max_custom_cards": 25,
             "mean_index_ms_per_card": 37.5,
             "examples": CURATED_EXAMPLES,
         }
@@ -91,6 +98,20 @@ class _MockChatEngine:
         removed = self.cards.pop(card_id, None) is not None
         return {"deleted": removed, "card_id": card_id, "active_cards": len(self.cards)}
 
+    def reset_kb(self):
+        self.cards = {
+            "fda_2025_46": {
+                "card_id": "fda_2025_46",
+                "bucket": "B1_fda",
+                "entity_name": "Nereus",
+                "brand_name": "Nereus",
+                "active_ingredient": "tradipitant",
+                "approval_date": "2025-12-30",
+                "card_text": "Drug: Nereus (tradipitant). Dose: 85 mg or 170 mg oral.",
+            }
+        }
+        return {"reset": True, "restored_count": 1, "active_cards": len(self.cards)}
+
 
 def _req(url: str, method: str = "GET", payload: dict | None = None):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -117,6 +138,7 @@ def test_chat_http_server_full_lifecycle():
         status, body = _req(f"{base_url}/api/status")
         assert status == 200
         st = json.loads(body)
+        assert st["state"] == "ready"
         assert st["active_cards"] == 1
         assert len(st["examples"]) == 6
 
@@ -134,7 +156,7 @@ def test_chat_http_server_full_lifecycle():
         except urllib.error.HTTPError as err:
             assert err.code == 400
 
-        # 5. Live card injection -> searchable -> instant deletion
+        # 5. Live card injection -> searchable -> instant deletion -> KB reset
         status, body = _req(
             f"{base_url}/api/cards",
             method="POST",
@@ -154,6 +176,11 @@ def test_chat_http_server_full_lifecycle():
         assert status == 200
         deleted = json.loads(body)
         assert deleted["deleted"] is True and deleted["active_cards"] == 1
+
+        status, body = _req(f"{base_url}/api/reset", method="POST", payload={})
+        assert status == 200
+        reset_res = json.loads(body)
+        assert reset_res["reset"] is True and reset_res["active_cards"] == 1
     finally:
         server.shutdown()
         server.server_close()
@@ -169,10 +196,29 @@ def test_chat_html_javascript_syntax_valid(tmp_path):
     m = re.search(r"<script>(.*)</script>", CHAT_HTML, re.S)
     assert m is not None
     js_code = m.group(1)
-    # Catch accidental literal newlines inside JS double-quoted strings even if node is absent
     assert '.join("\\n")' in js_code
     if shutil.which("node"):
         js_file = tmp_path / "chat_ui.js"
         js_file.write_text(js_code, encoding="utf-8")
         res = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True)
         assert res.returncode == 0, f"JS syntax error: {res.stderr}"
+
+
+def test_hf_space_bundle_staging(tmp_path):
+    import importlib.util
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "deploy_hf_space.py"
+    spec = importlib.util.spec_from_file_location("deploy_hf_space", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    bundle = mod.stage_space_bundle(tmp_path / "space_bundle")
+    assert (bundle / "Dockerfile").exists()
+    assert (bundle / "README.md").exists()
+    assert (bundle / "pyproject.toml").exists()
+    assert (bundle / "data" / "fda_2025_2026_approvals.json").exists()
+    assert (bundle / "src" / "plato_kblam" / "chat_app.py").exists()
+    readme = (bundle / "README.md").read_text(encoding="utf-8")
+    assert "sdk: docker" in readme and "app_port: 7860" in readme

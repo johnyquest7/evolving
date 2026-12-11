@@ -1,23 +1,31 @@
-"""Interactive Side-by-Side Local Chat UI for Base Gemma-3-1B vs. Evolving Arm 6 KV-Bank.
+"""Interactive Side-by-Side Local & Hugging Face Space Chat UI for Base Gemma-3-1B vs. Arm 6 KV-Bank.
 
-Runs locally on macOS Apple Silicon (MPS) or CUDA/CPU with ZERO extra web dependencies
-(uses Python's built-in `http.server.ThreadingHTTPServer`). Loads the frozen student model
-ONCE into unified memory and runs BOTH:
+Runs cleanly on macOS Apple Silicon (MPS), NVIDIA CUDA, CPU, and Hugging Face Docker Spaces
+with ZERO extra web-framework dependencies (uses Python's built-in `ThreadingHTTPServer`).
+
+Loads the frozen student model ONCE and runs BOTH:
   - Left pane:  Base `google/gemma-3-1b-it` (Zero-Shot, no external memory)
   - Right pane: Final Arm 6 (`self_maxsim` L20 + Shared-Prefix Lossless KV-Bank, K=1)
 
-Supports live ~40 ms drug/protocol injection (`POST /api/cards`) and instant O(1) hot-swap
-deletion (`DELETE /api/cards/<id>`) so you can watch evolving memory update and unlearn in real time.
+Features:
+  - Non-blocking background model load & KV indexing so port 7860 responds immediately
+    (HF Spaces health-check friendly) with a live progress bar in the browser.
+  - Live ~40 ms drug/protocol injection (`POST /api/cards`), instant O(1) deletion
+    (`DELETE /api/cards/<id>`), and instant KB reset (`POST /api/reset`).
 
 Usage:
+    # Local MacBook Pro:
     python -m plato_kblam.chat_app
-    python -m plato_kblam.chat_app --port 7860 --routing-layer 20
+
+    # Hugging Face Space / Docker:
+    python -m plato_kblam.chat_app --host 0.0.0.0 --port 7860 --no-browser
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import threading
 import time
 import urllib.parse
@@ -30,7 +38,6 @@ from typing import Any, Literal, Optional
 
 import numpy as np
 import torch
-from tqdm import tqdm
 
 from plato_kblam.dataset_medevolve import DEFAULT_FDA_JSON, MedicalCard, build_medevolve_benchmark
 from plato_kblam.device import resolve_runtime
@@ -51,22 +58,22 @@ ChatMode = Literal["both", "base", "evolving"]
 
 CURATED_EXAMPLES: list[dict[str, str]] = [
     {
-        "tag": "B1 Direct",
+        "tag": "Direct",
         "label": "Nereus (2025 FDA)",
         "question": "What is the active ingredient and FDA-approved indication for Nereus?",
     },
     {
-        "tag": "B1 Dosing",
+        "tag": "Dosing",
         "label": "Nereus Exact Dose",
         "question": "What is the FDA-approved recommended dosage and administration for Nereus (tradipitant)?",
     },
     {
-        "tag": "B1 Mechanism",
+        "tag": "Mechanism",
         "label": "Nereus Mechanism",
         "question": "What is the pharmacological mechanism of action of Nereus (tradipitant)?",
     },
     {
-        "tag": "B2 Override",
+        "tag": "Override",
         "label": "Hospital Protocol v2026",
         "question": (
             "Under the updated Hospital Protocol v2026, what is the first-line medication and exact dose "
@@ -74,7 +81,7 @@ CURATED_EXAMPLES: list[dict[str, str]] = [
         ),
     },
     {
-        "tag": "B3 Vignette",
+        "tag": "Vignette",
         "label": "Indirect Pain Vignette",
         "question": (
             "A 44-year-old man recovering from abdominoplasty has severe acute pain and a history of "
@@ -84,7 +91,7 @@ CURATED_EXAMPLES: list[dict[str, str]] = [
         ),
     },
     {
-        "tag": "B4 Refusal",
+        "tag": "Refusal",
         "label": "Out-of-KB Drug (Forzinity)",
         "question": "What is the FDA-approved indication and active ingredient of Forzinity?",
     },
@@ -118,7 +125,7 @@ def _card_to_dict(card: MedicalCard) -> dict[str, Any]:
 
 
 class EvolvingChatEngine:
-    """Thread-safe local engine hosting both Base Zero-Shot and Arm 6 KV-Bank on one frozen model."""
+    """Thread-safe engine hosting Base Zero-Shot and Arm 6 KV-Bank on one frozen model."""
 
     def __init__(
         self,
@@ -127,79 +134,182 @@ class EvolvingChatEngine:
         fda_json: str | Path = DEFAULT_FDA_JSON,
         device_pref: str = "auto",
         hf_token: Optional[str] = None,
+        *,
+        async_init: bool = True,
+        max_custom_cards: int = 25,
     ) -> None:
         self._lock = threading.Lock()
         self.student_id = student_id
+        self.requested_routing_layer = int(routing_layer)
+        self.fda_json = Path(fda_json)
+        self.hf_token = hf_token
+        self.max_custom_cards = max(1, int(max_custom_cards))
         self.profile = resolve_runtime(device_pref)  # type: ignore[arg-type]
 
+        # Live startup telemetry (read by /api/status immediately on port 7860)
+        self.state: str = "loading_model"
+        self.status_message: str = f"Loading {student_id} on {self.profile.hardware_name}..."
+        self.error_detail: Optional[str] = None
+        self.indexed_cards: int = 0
+        self.total_cards: int = 112
+        self.mean_index_ms: Optional[float] = None
+
+        self.model = None
+        self.tokenizer = None
+        self.device = self.profile.device
+        self.num_layers = 0
+        self.routing_layer = self.requested_routing_layer
+        self.target_layers: list[int] = []
+        self.stop_ids = None
+        self.wrappers: dict[int, Any] = {}
+        self.bank: Optional[PlatoRoutedKVBank] = None
+        self.prefix_ids: Optional[list[int]] = None
+        self.maxsim_index: Optional[TokenMaxSimIndex] = None
+        self.card_by_id: dict[str, MedicalCard] = {}
+
+        # Snapshot of initial 112 cards (for < 5 ms POST /api/reset on public HF Spaces!)
+        self._initial_snapshot: list[tuple[MedicalCard, dict[int, tuple[torch.Tensor, torch.Tensor]], np.ndarray]] = []
+        self._custom_card_ids: set[str] = set()
+
+        if async_init:
+            t = threading.Thread(target=self._initialize_safe, daemon=True)
+            t.start()
+        else:
+            self._initialize_safe()
+
+    def _initialize_safe(self) -> None:
+        try:
+            self._initialize()
+        except Exception as exc:
+            msg = str(exc)
+            if "401" in msg or "403" in msg or "gated" in msg.lower() or "token" in msg.lower():
+                friendly = (
+                    f"Access to {self.student_id} requires a Hugging Face token with Gemma-3 access. "
+                    "Set HF_TOKEN in your environment or Space Settings → Variables and secrets."
+                )
+            else:
+                friendly = f"Initialization error: {msg}"
+            with self._lock:
+                self.state = "error"
+                self.status_message = friendly
+                self.error_detail = msg
+            print(f"[Chat] ERROR during startup: {friendly}", flush=True)
+
+    def _initialize(self) -> None:
         print(
-            f"[Chat] Loading {student_id} on {self.profile.hardware_name} "
-            f"(dtype={self.profile.model_dtype})..."
+            f"[Chat] Loading {self.student_id} on {self.profile.hardware_name} "
+            f"(dtype={self.profile.model_dtype})...",
+            flush=True,
         )
-        self.model, self.tokenizer = load_model_and_tokenizer(
-            student_id, profile=self.profile, hf_token=hf_token
+        model, tokenizer = load_model_and_tokenizer(
+            self.student_id, profile=self.profile, hf_token=self.hf_token
         )
-        self.device = next(self.model.parameters()).device
-        self.num_layers = len(get_text_layers(self.model))
-        self.routing_layer = min(int(routing_layer), self.num_layers - 1)
-        self.target_layers = list(range(self.num_layers))
-        self.stop_ids = get_stop_token_ids(self.model, self.tokenizer)
+        device = next(model.parameters()).device
+        num_layers = len(get_text_layers(model))
+        routing_layer = min(self.requested_routing_layer, num_layers - 1)
+        target_layers = list(range(num_layers))
+        stop_ids = get_stop_token_ids(model, tokenizer)
 
         kb_cfg = PlatoKBLaMConfig(
-            base_model_id=student_id,
+            base_model_id=self.student_id,
             injection_mode="plato_kv_bank",
-            kb_layer_indices=self.target_layers,
+            kb_layer_indices=target_layers,
             sep_query_head=False,
             top_k_kb=1,
         )
-        self.wrappers = attach_rectangular_attention(self.model, kb_cfg, freeze_base=True)
-        self.bank = PlatoRoutedKVBank(procrustes_map=None, target_layers=self.target_layers)
-        self.prefix_ids = self.bank.prepare_shared_prefix(
-            self.model, self.tokenizer, wrappers=self.wrappers
-        )
+        wrappers = attach_rectangular_attention(model, kb_cfg, freeze_base=True)
+        bank = PlatoRoutedKVBank(procrustes_map=None, target_layers=target_layers)
+        prefix_ids = bank.prepare_shared_prefix(model, tokenizer, wrappers=wrappers)
 
         maxsim_dev = self.profile.device_type if self.profile.device_type in ("mps", "cuda") else None
-        self.maxsim_index = TokenMaxSimIndex(
+        maxsim_index = TokenMaxSimIndex(
             center_by_card_mean=True,
             storage_dtype=np.float16,
             torch_device=maxsim_dev,
         )
-        self.card_by_id: dict[str, MedicalCard] = {}
 
-        bench = build_medevolve_benchmark(fda_json, seed=42)
+        bench = build_medevolve_benchmark(self.fda_json, seed=42)
         cards = bench["cards"]
+        with self._lock:
+            self.state = "indexing"
+            self.total_cards = len(cards)
+            self.indexed_cards = 0
+            self.status_message = f"Indexing {len(cards)} MedEvolve-KB clinical cards into KV-Bank..."
+
+        snapshot: list[tuple[MedicalCard, dict[int, tuple[torch.Tensor, torch.Tensor]], np.ndarray]] = []
+        card_by_id: dict[str, MedicalCard] = {}
         t0 = time.perf_counter()
-        for card in tqdm(cards, desc="Indexing MedEvolve-KB into Arm 6 KV-Bank"):
+        for i, card in enumerate(cards, start=1):
             kvs, card_toks = extract_card_kv_and_routing_tokens(
-                self.model,
-                self.tokenizer,
+                model,
+                tokenizer,
                 card.card_text,
-                target_layers=self.target_layers,
-                routing_layer=self.routing_layer,
+                target_layers=target_layers,
+                routing_layer=routing_layer,
                 apply_local_rope=False,
                 drop_bos=True,
-                prefix_ids=self.prefix_ids,
+                prefix_ids=prefix_ids,
             )
-            self.bank.add_card(card, None, kvs)
-            self.maxsim_index.add_card(card.card_id, card_toks)
-            self.card_by_id[card.card_id] = card
-        self.bank.precompute_k1_caches(self.model, keep_on_device=False)
+            bank.add_card(card, None, kvs)
+            maxsim_index.add_card(card.card_id, card_toks)
+            card_by_id[card.card_id] = card
+            snapshot.append((card, kvs, card_toks.astype(np.float16)))
+            if i % 4 == 0 or i == len(cards):
+                with self._lock:
+                    self.indexed_cards = i
+                    self.status_message = f"Indexing MedEvolve-KB clinical cards ({i}/{len(cards)})..."
+
+        bank.precompute_k1_caches(model, keep_on_device=False)
         _sync_device(self.profile.device_type)
         elapsed = time.perf_counter() - t0
-        self.mean_index_ms = round((elapsed / max(1, len(cards))) * 1000.0, 2)
+        mean_ms = round((elapsed / max(1, len(cards))) * 1000.0, 2)
+
+        with self._lock:
+            self.model = model
+            self.tokenizer = tokenizer
+            self.device = device
+            self.num_layers = num_layers
+            self.routing_layer = routing_layer
+            self.target_layers = target_layers
+            self.stop_ids = stop_ids
+            self.wrappers = wrappers
+            self.bank = bank
+            self.prefix_ids = prefix_ids
+            self.maxsim_index = maxsim_index
+            self.card_by_id = card_by_id
+            self._initial_snapshot = snapshot
+            self._custom_card_ids.clear()
+            self.mean_index_ms = mean_ms
+            self.state = "ready"
+            self.status_message = f"Ready · {len(card_by_id)} cards indexed ({mean_ms} ms/card)"
+
         print(
-            f"[Chat] Ready! Indexed {len(self.card_by_id)} cards in {elapsed:.1f}s "
-            f"({self.mean_index_ms} ms/card)."
+            f"[Chat] Ready! Indexed {len(card_by_id)} cards in {elapsed:.1f}s ({mean_ms} ms/card).",
+            flush=True,
         )
+
+    def _require_ready(self) -> None:
+        if self.state == "error":
+            raise RuntimeError(self.status_message)
+        if self.state != "ready" or self.bank is None or self.maxsim_index is None or self.model is None:
+            raise RuntimeError(f"Model is still initializing ({self.status_message}). Please wait a moment.")
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
+            active_n = len(self.bank) if self.bank is not None else 0
             return {
+                "state": self.state,
+                "status_message": self.status_message,
+                "error_detail": self.error_detail,
+                "indexed_cards": self.indexed_cards,
+                "total_cards": self.total_cards,
                 "student_id": self.student_id,
                 "hardware": self.profile.hardware_name,
                 "dtype": str(self.profile.model_dtype),
                 "routing_layer": self.routing_layer,
-                "active_cards": len(self.bank),
+                "active_cards": active_n,
+                "custom_cards": len(self._custom_card_ids),
+                "max_custom_cards": self.max_custom_cards,
                 "mean_index_ms_per_card": self.mean_index_ms,
                 "examples": CURATED_EXAMPLES,
             }
@@ -207,6 +317,8 @@ class EvolvingChatEngine:
     def list_cards(self, query: str = "", limit: int = 200) -> list[dict[str, Any]]:
         q = query.strip().lower()
         with self._lock:
+            if self.bank is None:
+                return []
             cards = list(self.bank.active_cards())
         if q:
             cards = [
@@ -217,13 +329,14 @@ class EvolvingChatEngine:
                 or q in c.card_text.lower()
                 or q in c.bucket.lower()
             ]
-        # Show custom cards first, then protocol overrides, then FDA drugs
         priority = {"custom": 0, "B2_counterfactual": 1, "B1_fda": 2}
         cards.sort(key=lambda c: (priority.get(c.bucket, 3), c.entity_name.lower()))
         return [_card_to_dict(c) for c in cards[:limit]]
 
     @torch.no_grad()
     def _route_self_maxsim(self, question: str, top_k: int = 3) -> tuple[list[tuple[MedicalCard, float]], float]:
+        assert self.model is not None and self.tokenizer is not None
+        assert self.maxsim_index is not None and self.bank is not None
         _sync_device(self.profile.device_type)
         t0 = time.perf_counter()
         q_enc = self.tokenizer(question, return_tensors="pt", add_special_tokens=True).to(self.device)
@@ -248,6 +361,7 @@ class EvolvingChatEngine:
 
     @torch.no_grad()
     def _generate_base(self, question: str, max_new_tokens: int) -> dict[str, Any]:
+        assert self.model is not None and self.tokenizer is not None
         prompt = f"{BASE_SYSTEM_PROMPT}\n\nQuestion: {question}"
         enc = encode_chat_prompt(self.tokenizer, prompt, device=self.device)
         _sync_device(self.profile.device_type)
@@ -268,6 +382,7 @@ class EvolvingChatEngine:
 
     @torch.no_grad()
     def _generate_evolving(self, question: str, max_new_tokens: int) -> dict[str, Any]:
+        assert self.model is not None and self.tokenizer is not None and self.bank is not None
         routed, routing_ms = self._route_self_maxsim(question, top_k=3)
         top_only = routed[:1]
 
@@ -320,6 +435,8 @@ class EvolvingChatEngine:
             raise ValueError("Question cannot be empty.")
         max_toks = max(16, min(512, int(max_new_tokens)))
         with self._lock:
+            self._require_ready()
+            assert self.bank is not None
             out: dict[str, Any] = {
                 "question": q,
                 "mode": mode,
@@ -344,7 +461,9 @@ class EvolvingChatEngine:
         name = entity_name.strip()
         body = card_text.strip()
         if not name or not body:
-            raise ValueError("Both entity_name and card_text are required.")
+            raise ValueError("Both drug/protocol name and clinical update text are required.")
+        if len(body) > 2000:
+            raise ValueError("Clinical update text must be 2,000 characters or fewer.")
 
         cid = f"custom_{uuid.uuid4().hex[:8]}"
         card = MedicalCard(
@@ -360,6 +479,13 @@ class EvolvingChatEngine:
             metadata={"live_injected": True},
         )
         with self._lock:
+            self._require_ready()
+            assert self.model is not None and self.tokenizer is not None
+            assert self.bank is not None and self.maxsim_index is not None
+            if len(self._custom_card_ids) >= self.max_custom_cards:
+                raise ValueError(
+                    f"Custom card limit ({self.max_custom_cards}) reached. Click 'Reset KB' to clear."
+                )
             _sync_device(self.profile.device_type)
             t0 = time.perf_counter()
             kvs, card_toks = extract_card_kv_and_routing_tokens(
@@ -376,6 +502,7 @@ class EvolvingChatEngine:
             self.bank.precompute_k1_caches(self.model, keep_on_device=False, card_ids=[cid])
             self.maxsim_index.add_card(cid, card_toks)
             self.card_by_id[cid] = card
+            self._custom_card_ids.add(cid)
             _sync_device(self.profile.device_type)
             dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             return {
@@ -387,12 +514,43 @@ class EvolvingChatEngine:
     def delete_card(self, card_id: str) -> dict[str, Any]:
         cid = card_id.strip()
         with self._lock:
+            self._require_ready()
+            assert self.bank is not None and self.maxsim_index is not None
             removed_bank = self.bank.delete_card(cid)
             removed_idx = self.maxsim_index.delete_card(cid)
             self.card_by_id.pop(cid, None)
+            self._custom_card_ids.discard(cid)
             return {
                 "deleted": bool(removed_bank or removed_idx),
                 "card_id": cid,
+                "active_cards": len(self.bank),
+            }
+
+    def reset_kb(self) -> dict[str, Any]:
+        """Restore the exact default 112 MedEvolve-KB cards in < 5 ms (no re-encoding)."""
+        with self._lock:
+            self._require_ready()
+            assert self.bank is not None and self.maxsim_index is not None and self.model is not None
+            # Remove custom cards
+            for cid in list(self._custom_card_ids):
+                self.bank.delete_card(cid)
+                self.maxsim_index.delete_card(cid)
+                self.card_by_id.pop(cid, None)
+            self._custom_card_ids.clear()
+
+            # Restore any deleted default cards from the initial snapshot
+            restored_ids: list[str] = []
+            for card, kvs, toks in self._initial_snapshot:
+                if not self.bank.has_card(card.card_id):
+                    self.bank.add_card(card, None, kvs)
+                    self.maxsim_index.add_card(card.card_id, toks)
+                    self.card_by_id[card.card_id] = card
+                    restored_ids.append(card.card_id)
+            if restored_ids:
+                self.bank.precompute_k1_caches(self.model, keep_on_device=False, card_ids=restored_ids)
+            return {
+                "reset": True,
+                "restored_count": len(restored_ids),
                 "active_cards": len(self.bank),
             }
 
@@ -402,282 +560,805 @@ CHAT_HTML = r"""<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Plato-KBLaM · Side-by-Side Evolving Memory Chat</title>
+  <title>Plato-KBLaM · MedEvolve-KB Evolving Memory Workbench</title>
+  <meta name="description" content="Compare a frozen 1B Gemma language model against self-routed lossless KV memory on 2025–2026 FDA drug approvals, live 40 ms knowledge injection, and instant unlearning." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <style>
     :root {
-      --bg: #0b1117;
-      --panel: #111923;
-      --panel-2: #16212e;
-      --border: #243243;
-      --text: #e6edf3;
-      --muted: #8b9bb0;
-      --accent: #10b981;
-      --accent-soft: rgba(16, 185, 129, 0.14);
-      --base-accent: #64748b;
-      --base-soft: rgba(100, 116, 139, 0.14);
-      --blue: #38bdf8;
-      --danger: #f43f5e;
-      --danger-soft: rgba(244, 63, 94, 0.14);
-      --radius: 12px;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
+      --canvas: hsl(42, 22%, 96%);
+      --surface: hsl(0, 0%, 100%);
+      --surface-subtle: hsl(40, 18%, 98%);
+      --surface-muted: hsl(38, 16%, 93%);
+      --border: hsl(36, 14%, 86%);
+      --border-strong: hsl(36, 12%, 76%);
+      --ink: hsl(215, 28%, 14%);
+      --ink-secondary: hsl(215, 14%, 38%);
+      --ink-muted: hsl(215, 12%, 52%);
+      --teal: hsl(172, 68%, 27%);
+      --teal-hover: hsl(172, 72%, 22%);
+      --teal-soft: hsl(170, 42%, 94%);
+      --teal-border: hsl(171, 34%, 80%);
+      --danger: hsl(352, 65%, 45%);
+      --danger-soft: hsl(352, 75%, 96%);
+      --danger-border: hsl(352, 55%, 84%);
+      --amber-soft: hsl(38, 85%, 94%);
+      --amber-ink: hsl(30, 72%, 32%);
+      --shadow-xs: 0 1px 2px rgba(25, 34, 46, 0.04);
+      --shadow-sm: 0 1px 2px rgba(25, 34, 46, 0.05), 0 4px 12px rgba(25, 34, 46, 0.04);
+      --shadow-md: 0 2px 6px rgba(25, 34, 46, 0.06), 0 12px 28px rgba(25, 34, 46, 0.06);
+      --radius-sm: 8px;
+      --radius-md: 12px;
+      --radius-lg: 16px;
+      --font-serif: "Newsreader", Georgia, "Times New Roman", serif;
+      --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
     }
+
     * { box-sizing: border-box; }
     html, body {
       margin: 0; padding: 0; height: 100%;
-      background: var(--bg); color: var(--text);
-      font-family: var(--sans); font-size: 14px; line-height: 1.5;
+      background: var(--canvas);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
     }
-    .app {
+
+    .shell {
       display: grid;
-      grid-template-columns: 330px 1fr;
-      grid-template-rows: 58px 1fr;
+      grid-template-columns: 344px minmax(0, 1fr);
+      grid-template-rows: 62px minmax(0, 1fr);
       height: 100vh;
       overflow: hidden;
     }
+
+    /* Header */
     header {
       grid-column: 1 / -1;
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 0 20px;
-      background: var(--panel);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 0 22px;
+      background: var(--surface);
       border-bottom: 1px solid var(--border);
+      box-shadow: var(--shadow-xs);
+      z-index: 20;
+    }
+    .brand-group {
+      display: flex;
+      align-items: baseline;
       gap: 12px;
+      min-width: 0;
     }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; }
-    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
-    .pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .pill {
-      font-size: 12px; padding: 4px 10px; border-radius: 999px;
-      background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+    .mobile-menu-btn {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      background: var(--surface-muted);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 6px 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
     }
-    .pill strong { color: var(--text); font-weight: 600; }
-    .pill.live { border-color: rgba(16,185,129,0.45); color: #6ee7b7; background: var(--accent-soft); }
+    header h1 {
+      margin: 0;
+      font-family: var(--font-serif);
+      font-size: 21px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+    .subtitle {
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .meta-strip {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+    .meta-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+    }
+    .meta-chip strong { color: var(--ink); font-weight: 600; }
+    .meta-chip.teal {
+      background: var(--teal-soft);
+      border-color: var(--teal-border);
+      color: var(--teal);
+    }
+    .meta-chip.teal strong { color: var(--teal); }
 
-    .controls { display: flex; align-items: center; gap: 8px; }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
     select, input, textarea {
-      background: var(--panel-2); color: var(--text);
-      border: 1px solid var(--border); border-radius: 8px;
-      padding: 6px 10px; font-family: inherit; font-size: 13px;
+      font-family: var(--font-sans);
+      font-size: 13px;
+      color: var(--ink);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 7px 10px;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
-    select:focus, input:focus, textarea:focus { outline: none; border-color: var(--accent); }
-
-    aside {
-      background: var(--panel);
-      border-right: 1px solid var(--border);
-      display: flex; flex-direction: column;
-      overflow-y: auto;
-      padding: 14px;
-      gap: 16px;
-    }
-    .section-title {
-      font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
-      color: var(--muted); font-weight: 600; margin-bottom: 8px;
-      display: flex; align-items: center; justify-content: space-between;
-    }
-    .example-list { display: flex; flex-direction: column; gap: 6px; }
-    .example-btn {
-      text-align: left; width: 100%; cursor: pointer;
-      background: var(--panel-2); color: var(--text);
-      border: 1px solid var(--border); border-radius: 8px;
-      padding: 8px 10px; font-size: 12.5px; transition: border-color .15s, background .15s;
-      display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    }
-    .example-btn:hover { border-color: var(--accent); background: #1a2736; }
-    .tag {
-      font-size: 10.5px; font-weight: 600; padding: 2px 6px; border-radius: 5px;
-      background: rgba(56, 189, 248, 0.14); color: var(--blue); white-space: nowrap;
+    select:focus, input:focus, textarea:focus {
+      outline: none;
+      border-color: var(--teal);
+      box-shadow: 0 0 0 3px rgba(20, 114, 103, 0.12);
     }
 
-    .card-form {
-      background: var(--panel-2); border: 1px solid var(--border);
-      border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 8px;
-    }
-    .card-form textarea { min-height: 76px; resize: vertical; font-size: 12px; }
-    .row { display: flex; gap: 6px; }
     .btn {
-      cursor: pointer; border: none; border-radius: 8px; padding: 7px 12px;
-      font-size: 12.5px; font-weight: 600; transition: opacity .15s, transform .05s;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      padding: 7px 13px;
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.08s ease, opacity 0.15s ease;
     }
     .btn:active { transform: translateY(1px); }
-    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-    .btn-primary { background: var(--accent); color: #052e1e; }
-    .btn-secondary { background: #223041; color: var(--text); border: 1px solid var(--border); }
-    .btn-danger { background: var(--danger-soft); color: #fda4af; border: 1px solid rgba(244,63,94,0.35); padding: 4px 8px; font-size: 11px; }
-    .btn-danger:hover { background: rgba(244,63,94,0.25); }
-    .toast { font-size: 12px; color: #6ee7b7; min-height: 16px; }
-    .toast.error { color: #fda4af; }
+    .btn:disabled { opacity: 0.48; cursor: not-allowed; transform: none; }
+    .btn-primary {
+      background: var(--teal);
+      color: #ffffff;
+      box-shadow: var(--shadow-xs);
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--teal-hover); }
+    .btn-ghost {
+      background: var(--surface);
+      color: var(--ink-secondary);
+      border-color: var(--border);
+    }
+    .btn-ghost:hover:not(:disabled) {
+      background: var(--surface-muted);
+      color: var(--ink);
+      border-color: var(--border-strong);
+    }
+    .btn-danger-soft {
+      background: var(--danger-soft);
+      color: var(--danger);
+      border-color: var(--danger-border);
+      padding: 4px 9px;
+      font-size: 11.5px;
+    }
+    .btn-danger-soft:hover:not(:disabled) {
+      background: hsl(352, 75%, 92%);
+    }
 
+    /* Left Memory Rail */
+    aside {
+      background: var(--surface-subtle);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      padding: 16px;
+      overflow-y: auto;
+    }
+    .rail-section {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .rail-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .rail-head h2 {
+      margin: 0;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--ink-muted);
+    }
+    .example-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .example-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      text-align: left;
+      padding: 8px 11px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      color: var(--ink);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      box-shadow: var(--shadow-xs);
+      transition: border-color 0.15s ease, transform 0.1s ease, background 0.15s ease;
+    }
+    .example-btn:hover:not(:disabled) {
+      border-color: var(--teal);
+      background: var(--teal-soft);
+      transform: translateX(2px);
+    }
+    .example-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .tag {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: var(--surface-muted);
+      color: var(--ink-secondary);
+      flex-shrink: 0;
+    }
+
+    .inject-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 12px;
+      box-shadow: var(--shadow-xs);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .inject-box textarea {
+      min-height: 82px;
+      resize: vertical;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .toast {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--teal);
+      min-height: 17px;
+    }
+    .toast.error { color: var(--danger); }
+
+    .kb-section {
+      flex: 1;
+      min-height: 220px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
     .kb-list {
-      display: flex; flex-direction: column; gap: 6px;
-      max-height: 290px; overflow-y: auto; padding-right: 2px;
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-right: 2px;
     }
     .kb-item {
-      background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
-      padding: 7px 9px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      transition: border-color 0.15s ease;
     }
-    .kb-item-meta { min-width: 0; }
-    .kb-item-name { font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .kb-item-id { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+    .kb-item:hover { border-color: var(--border-strong); }
+    .kb-item-info { min-width: 0; }
+    .kb-item-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .kb-item-sub {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--ink-muted);
+    }
 
+    /* Main Workspace */
     main {
-      display: flex; flex-direction: column; height: 100%; overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      height: 100%;
+      overflow: hidden;
+      background: var(--canvas);
     }
-    .chat-stream {
-      flex: 1; overflow-y: auto; padding: 20px 24px;
-      display: flex; flex-direction: column; gap: 20px;
-    }
-    .empty-state {
-      margin: auto; max-width: 680px; text-align: center; color: var(--muted);
-      background: var(--panel); border: 1px dashed var(--border); border-radius: 16px;
-      padding: 32px 28px;
-    }
-    .empty-state h2 { color: var(--text); margin: 0 0 8px; font-size: 19px; }
-    .empty-state p { margin: 6px 0; font-size: 13.5px; }
 
-    .turn { display: flex; flex-direction: column; gap: 10px; }
-    .user-msg {
-      align-self: flex-end; max-width: 78%;
-      background: #1d3557; border: 1px solid #2b4c7e; color: #f0f6fc;
-      padding: 10px 14px; border-radius: 14px 14px 4px 14px; font-size: 14px;
+    .init-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 24px;
+      background: var(--amber-soft);
+      border-bottom: 1px solid hsl(36, 55%, 82%);
+      color: var(--amber-ink);
+      font-size: 13px;
     }
+    .init-banner.visible { display: flex; }
+    .init-banner.error {
+      background: var(--danger-soft);
+      border-bottom-color: var(--danger-border);
+      color: var(--danger);
+    }
+    .progress-track {
+      width: 220px;
+      height: 7px;
+      border-radius: 999px;
+      background: rgba(146, 86, 20, 0.15);
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 10%;
+      background: var(--teal);
+      border-radius: 999px;
+      transition: width 0.35s ease;
+    }
+
+    .stream {
+      flex: 1;
+      overflow-y: auto;
+      padding: 24px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    /* Editorial Empty State */
+    .hero {
+      max-width: 780px;
+      margin: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 32px 34px;
+      box-shadow: var(--shadow-md);
+    }
+    .hero-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.09em;
+      color: var(--teal);
+      margin-bottom: 8px;
+    }
+    .hero h2 {
+      margin: 0 0 10px;
+      font-family: var(--font-serif);
+      font-size: 28px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      line-height: 1.22;
+      color: var(--ink);
+    }
+    .hero p {
+      margin: 0 0 20px;
+      font-size: 14.5px;
+      color: var(--ink-secondary);
+      line-height: 1.6;
+    }
+    .metrics-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+      padding: 14px 0;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 20px;
+    }
+    .metric-cell { display: flex; flex-direction: column; gap: 2px; }
+    .metric-val {
+      font-family: var(--font-serif);
+      font-size: 21px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: -0.02em;
+    }
+    .metric-lbl { font-size: 11.5px; color: var(--ink-muted); }
+    .walkthrough {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+    .step-item {
+      padding: 11px 12px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      font-size: 12.5px;
+      color: var(--ink-secondary);
+    }
+    .step-item strong { display: block; color: var(--ink); margin-bottom: 3px; font-size: 12.5px; }
+
+    /* Conversation Turns */
+    .turn {
+      max-width: 1060px;
+      width: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      animation: fadeSlide 0.22s ease-out;
+    }
+    @keyframes fadeSlide {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .user-bubble {
+      align-self: flex-end;
+      max-width: 78%;
+      background: var(--ink);
+      color: #f8fafc;
+      padding: 10px 15px;
+      border-radius: 14px 14px 4px 14px;
+      font-size: 14px;
+      line-height: 1.5;
+      box-shadow: var(--shadow-sm);
+    }
+
     .compare-grid {
-      display: grid; grid-template-columns: 1fr 1fr; gap: 14px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      align-items: start;
     }
     .compare-grid.single { grid-template-columns: 1fr; }
-    .model-card {
-      background: var(--panel); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 14px 16px;
-      display: flex; flex-direction: column; gap: 10px;
-    }
-    .model-card.evolving {
-      border-color: rgba(16, 185, 129, 0.45);
-      box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.12) inset;
-    }
-    .model-head {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      padding-bottom: 8px; border-bottom: 1px solid var(--border);
-    }
-    .model-title { font-weight: 650; font-size: 13px; display: flex; align-items: center; gap: 8px; }
-    .badge-base { background: var(--base-soft); color: #cbd5e1; padding: 2px 7px; border-radius: 6px; font-size: 11px; }
-    .badge-arm6 { background: var(--accent-soft); color: #6ee7b7; padding: 2px 7px; border-radius: 6px; font-size: 11px; }
-    .latency { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
-    .answer-body { white-space: pre-wrap; font-size: 14px; color: var(--text); }
 
-    details.route-box {
-      background: var(--panel-2); border: 1px solid var(--border);
-      border-radius: 8px; padding: 8px 10px; font-size: 12px;
+    .answer-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
     }
-    details.route-box summary {
-      cursor: pointer; color: #6ee7b7; font-weight: 500;
-      display: flex; align-items: center; justify-content: space-between; list-style: none;
+    .answer-panel.evolving {
+      border-top: 3px solid var(--teal);
     }
-    .route-card-text {
-      margin-top: 8px; padding: 8px; background: var(--bg);
-      border-radius: 6px; font-family: var(--mono); font-size: 11.5px;
-      color: #cbd5e1; white-space: pre-wrap; max-height: 180px; overflow-y: auto;
+    .answer-panel.base {
+      border-top: 3px solid var(--border-strong);
     }
-    .cand-row {
-      margin-top: 8px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+    .panel-head {
+      display: flex;
+      align-items: center;
       justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
     }
-    .cand-pill {
-      font-family: var(--mono); font-size: 11px; padding: 2px 7px;
-      border-radius: 5px; background: var(--bg); border: 1px solid var(--border); color: var(--muted);
+    .panel-title {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .panel-name {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .answer-panel.evolving .panel-name { color: var(--teal); }
+    .panel-sub { font-size: 11.5px; color: var(--ink-muted); }
+    .latency-tag {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-secondary);
+      background: var(--surface-muted);
+      padding: 3px 8px;
+      border-radius: 6px;
+      white-space: nowrap;
+    }
+    .answer-text {
+      white-space: pre-wrap;
+      font-size: 14.5px;
+      line-height: 1.62;
+      color: var(--ink);
     }
 
-    .composer {
+    details.memory-trace {
       border-top: 1px solid var(--border);
-      background: var(--panel);
-      padding: 12px 20px;
-      display: flex; gap: 10px; align-items: flex-end;
+      padding-top: 10px;
+      font-size: 12px;
     }
-    .composer textarea {
-      flex: 1; min-height: 44px; max-height: 140px; resize: none;
-      padding: 10px 12px; font-size: 14px; border-radius: 10px;
+    details.memory-trace summary {
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      color: var(--teal);
+      font-weight: 600;
+      list-style: none;
+    }
+    details.memory-trace summary::-webkit-details-marker { display: none; }
+    .trace-meta {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 400;
+      color: var(--ink-muted);
+    }
+    .trace-card-body {
+      margin-top: 10px;
+      padding: 10px 12px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: var(--ink-secondary);
+      white-space: pre-wrap;
+      max-height: 190px;
+      overflow-y: auto;
+    }
+    .trace-footer {
+      margin-top: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .cand-group { display: flex; gap: 6px; flex-wrap: wrap; }
+    .cand-chip {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--surface-muted);
+      color: var(--ink-secondary);
+    }
+
+    .loading-panel {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 14px 18px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      color: var(--ink-secondary);
+      font-size: 13px;
     }
     .spinner {
-      display: inline-block; width: 13px; height: 13px;
-      border: 2px solid rgba(16,185,129,0.25); border-top-color: var(--accent);
-      border-radius: 50%; animation: spin .7s linear infinite;
+      width: 15px;
+      height: 15px;
+      border: 2px solid var(--teal-border);
+      border-top-color: var(--teal);
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+      flex-shrink: 0;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
-    @media (max-width: 960px) {
-      .app { grid-template-columns: 1fr; }
-      aside { display: none; }
+
+    /* Composer */
+    .composer-wrap {
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      padding: 14px 24px;
+    }
+    .composer {
+      max-width: 1060px;
+      margin: 0 auto;
+      display: flex;
+      gap: 10px;
+      align-items: flex-end;
+    }
+    .composer textarea {
+      flex: 1;
+      min-height: 46px;
+      max-height: 140px;
+      resize: none;
+      padding: 11px 14px;
+      font-size: 14px;
+      border-radius: 10px;
+    }
+    .composer-hint {
+      max-width: 1060px;
+      margin: 6px auto 0;
+      display: flex;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+    .composer-hint a { color: var(--teal); text-decoration: none; font-weight: 500; }
+    .composer-hint a:hover { text-decoration: underline; }
+
+    .drawer-backdrop { display: none; }
+
+    @media (max-width: 980px) {
+      .shell { grid-template-columns: 1fr; }
+      .mobile-menu-btn { display: inline-flex; }
+      .subtitle, .meta-strip { display: none; }
+      aside {
+        position: fixed;
+        top: 62px; left: 0; bottom: 0;
+        width: min(340px, 88vw);
+        z-index: 40;
+        transform: translateX(-105%);
+        transition: transform 0.22s ease;
+        box-shadow: var(--shadow-md);
+      }
+      aside.open { transform: translateX(0); }
+      .drawer-backdrop.open {
+        display: block;
+        position: fixed;
+        inset: 62px 0 0 0;
+        background: rgba(15, 23, 42, 0.35);
+        z-index: 30;
+      }
       .compare-grid { grid-template-columns: 1fr; }
+      .metrics-row { grid-template-columns: repeat(2, 1fr); }
+      .walkthrough { grid-template-columns: 1fr; }
     }
   </style>
 </head>
 <body>
-  <div class="app">
+  <div class="shell">
     <header>
-      <div class="brand">
-        <span class="dot"></span>
-        <span>Plato-KBLaM · Side-by-Side Chat</span>
+      <div class="brand-group">
+        <button class="mobile-menu-btn" id="mobile-menu-btn" type="button">Memory &amp; Prompts</button>
+        <h1>Plato-KBLaM</h1>
+        <span class="subtitle">Self-Routed Evolving KV Memory · MedEvolve-KB</span>
       </div>
-      <div class="pills">
-        <span class="pill" id="pill-model">Loading model…</span>
-        <span class="pill" id="pill-hw">…</span>
-        <span class="pill live" id="pill-cards"><strong>—</strong> cards in KV-Bank</span>
+
+      <div class="meta-strip">
+        <span class="meta-chip" id="pill-model">Initializing…</span>
+        <span class="meta-chip" id="pill-hw">Detecting hardware</span>
+        <span class="meta-chip teal" id="pill-cards"><strong>—</strong> cards</span>
       </div>
-      <div class="controls">
-        <select id="mode-select" title="Comparison mode">
-          <option value="both" selected>Compare Side-by-Side</option>
-          <option value="evolving">Arm 6 Evolving Only</option>
-          <option value="base">Base Zero-Shot Only</option>
+
+      <div class="header-actions">
+        <select id="mode-select" aria-label="Comparison mode">
+          <option value="both" selected>Side-by-Side</option>
+          <option value="evolving">Arm 6 Only</option>
+          <option value="base">Base Only</option>
         </select>
-        <select id="tokens-select" title="Max generated tokens">
+        <select id="tokens-select" aria-label="Max generated tokens">
           <option value="128">128 tok</option>
           <option value="160" selected>160 tok</option>
           <option value="256">256 tok</option>
         </select>
-        <button class="btn btn-secondary" id="clear-btn">Clear</button>
+        <button class="btn btn-ghost" id="clear-btn" type="button">Clear</button>
       </div>
     </header>
 
-    <aside>
-      <div>
-        <div class="section-title">1-Click Clinical Test Prompts</div>
+    <div class="drawer-backdrop" id="drawer-backdrop"></div>
+
+    <aside id="memory-rail" aria-label="Clinical Memory Controls">
+      <section class="rail-section">
+        <div class="rail-head">
+          <h2>1-Click Clinical Prompts</h2>
+        </div>
         <div class="example-list" id="example-list"></div>
-      </div>
+      </section>
 
-      <div>
-        <div class="section-title">
-          <span>Live Memory Injection (~40 ms)</span>
-          <button class="btn btn-secondary" id="prefill-demo-btn" style="padding:2px 7px;font-size:11px;">Demo Drug</button>
+      <section class="rail-section">
+        <div class="rail-head">
+          <h2>Inject New Drug (~40 ms)</h2>
+          <button class="btn btn-ghost" id="prefill-demo-btn" type="button" style="padding:3px 8px;font-size:11.5px;">Prefill Demo</button>
         </div>
-        <div class="card-form">
-          <input id="new-entity" placeholder="Drug or protocol name (e.g. CardioNova)" />
-          <textarea id="new-text" placeholder="Clinical update text (indication, exact mg dose, schedule, mechanism)…"></textarea>
-          <div class="row">
-            <button class="btn btn-primary" id="inject-btn" style="flex:1;">+ Inject into KV-Bank</button>
-          </div>
-          <div class="toast" id="inject-toast"></div>
+        <div class="inject-box">
+          <input id="new-entity" placeholder="Drug or protocol name (e.g. CardioNova)" aria-label="Drug or protocol name" />
+          <textarea id="new-text" placeholder="Indication, exact mg dose, schedule, and mechanism…" aria-label="Clinical update text"></textarea>
+          <button class="btn btn-primary" id="inject-btn" type="button">+ Inject into KV-Bank</button>
+          <div class="toast" id="inject-toast" role="status" aria-live="polite"></div>
         </div>
-      </div>
+      </section>
 
-      <div style="flex:1; display:flex; flex-direction:column; min-height:0;">
-        <div class="section-title">
-          <span>Active KV-Bank Cards</span>
-          <span id="kb-count-label">—</span>
+      <section class="rail-section kb-section">
+        <div class="rail-head">
+          <h2>Active KV-Bank (<span id="kb-count-label">0</span>)</h2>
+          <button class="btn btn-ghost" id="reset-kb-btn" type="button" style="padding:3px 8px;font-size:11.5px;" title="Restore default 112 MedEvolve-KB cards">Reset KB</button>
         </div>
-        <input id="kb-search" placeholder="Search 2025-2026 FDA drugs or protocols…" style="margin-bottom:8px; width:100%;" />
+        <input id="kb-search" placeholder="Search 2025–2026 FDA drugs or protocols…" aria-label="Search active cards" />
         <div class="kb-list" id="kb-list"></div>
-      </div>
+      </section>
     </aside>
 
     <main>
-      <div class="chat-stream" id="chat-stream">
-        <div class="empty-state" id="empty-state">
-          <h2>Compare Base Gemma-3-1B vs. Evolving Arm 6 KV-Bank</h2>
-          <p>Ask about any <strong>2025–2026 FDA novel drug approval</strong>, <strong>Hospital Protocol v2026 override</strong>, or <strong>indirect patient vignette</strong> — or inject your own brand-new drug in ~40 ms on the left and query it immediately.</p>
-          <p style="font-size:12.5px; color:#6ee7b7;">Zero external search model · Zero fine-tuning · Instant O(1) deletion · 0% forgetting</p>
+      <div class="init-banner" id="init-banner" role="status">
+        <span id="init-text">Starting engine…</span>
+        <div class="progress-track" id="init-progress-wrap">
+          <div class="progress-fill" id="init-progress-fill"></div>
         </div>
       </div>
 
-      <div class="composer">
-        <textarea id="prompt-input" placeholder="Ask about a 2025–2026 FDA drug, exact dosage, mechanism, or clinical vignette… (Enter to send)"></textarea>
-        <button class="btn btn-primary" id="send-btn" style="height:44px; padding:0 20px;">Send</button>
+      <div class="stream" id="chat-stream">
+        <article class="hero" id="empty-state">
+          <div class="hero-eyebrow">Frozen 1B LLM · Zero External Retriever · Zero Fine-Tuning</div>
+          <h2>Compare Base Gemma-3-1B Against Self-Routed Lossless KV Memory</h2>
+          <p>
+            Out of the box, <code>google/gemma-3-1b-it</code> scores <strong>1.1%</strong> on post-cutoff 2025–2026 FDA novel drugs.
+            <strong>Arm 6</strong> uses Gemma’s own Layer-20 token states (<code>self_maxsim</code>) to retrieve precomputed native KV blocks —
+            beating Top-3 Hybrid RAG on accuracy, exact dosage fidelity, refusal calibration, and time-to-first-token with <strong>0% forgetting</strong>.
+          </p>
+
+          <div class="metrics-row">
+            <div class="metric-cell">
+              <span class="metric-val">76.6%</span>
+              <span class="metric-lbl">vs. 67.5% Hybrid RAG</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-val">2.27×</span>
+              <span class="metric-lbl">Faster TTFT (23.1 ms)</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-val">95.3%</span>
+              <span class="metric-lbl">R@1 at M=5,000 cards</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-val">0.0%</span>
+              <span class="metric-lbl">Catastrophic forgetting</span>
+            </div>
+          </div>
+
+          <div class="walkthrough">
+            <div class="step-item">
+              <strong>1. Test 2025–2026 FDA Drugs</strong>
+              Click any prompt on the left (e.g., <em>Nereus Exact Dose</em> or <em>Indirect Pain Vignette</em>).
+            </div>
+            <div class="step-item">
+              <strong>2. Teach a Drug in ~40 ms</strong>
+              Click <em>Prefill Demo</em> → <em>+ Inject into KV-Bank</em> → <em>Send</em> to test live updates.
+            </div>
+            <div class="step-item">
+              <strong>3. Unlearn in 1 Click</strong>
+              Expand <em>Routed Card</em> and click <em>Unlearn Card</em>, then re-ask the same question.
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="composer-wrap">
+        <div class="composer">
+          <textarea id="prompt-input" placeholder="Ask about a 2025–2026 FDA drug, exact dosage, mechanism, or clinical vignette…" aria-label="Ask a clinical pharmacology question"></textarea>
+          <button class="btn btn-primary" id="send-btn" type="button" style="height:46px;padding:0 22px;">Send</button>
+        </div>
+        <div class="composer-hint">
+          <span>Press <strong>Enter</strong> to send · <strong>Shift+Enter</strong> for a new line</span>
+          <span>Research demo · <a href="https://github.com/johnyquest7/evolving" target="_blank" rel="noopener">github.com/johnyquest7/evolving</a></span>
+        </div>
       </div>
     </main>
   </div>
@@ -688,6 +1369,9 @@ CHAT_HTML = r"""<!doctype html>
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
+    let engineReady = false;
+    let pollTimer = null;
+
     async function fetchJSON(url, opts = {}) {
       const res = await fetch(url, opts);
       const raw = await res.text();
@@ -695,7 +1379,7 @@ CHAT_HTML = r"""<!doctype html>
       try {
         data = raw ? JSON.parse(raw) : {};
       } catch (_e) {
-        if (!res.ok) throw new Error(raw.slice(0, 160) || `HTTP ${res.status}`);
+        if (!res.ok) throw new Error(raw.slice(0, 180) || `HTTP ${res.status}`);
         throw new Error(`Invalid JSON response from ${url}`);
       }
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -708,19 +1392,30 @@ CHAT_HTML = r"""<!doctype html>
       t.classList.toggle("error", Boolean(isError));
     }
 
-    async function loadStatus() {
-      const st = await fetchJSON("/api/status");
-      el("pill-model").innerHTML = `<strong>${esc(st.student_id)}</strong> · L${st.routing_layer}`;
-      el("pill-hw").textContent = st.hardware;
-      updateCardCount(st.active_cards);
+    function setInteractiveEnabled(enabled) {
+      engineReady = enabled;
+      el("send-btn").disabled = !enabled;
+      el("inject-btn").disabled = !enabled;
+      el("reset-kb-btn").disabled = !enabled;
+      document.querySelectorAll(".example-btn").forEach((b) => { b.disabled = !enabled; });
+    }
 
+    function updateCardCount(n) {
+      el("pill-cards").innerHTML = `<strong>${n}</strong> cards`;
+      el("kb-count-label").textContent = String(n);
+    }
+
+    function renderExamples(examples) {
       const list = el("example-list");
-      list.innerHTML = "";
-      for (const ex of st.examples || []) {
+      if (list.childElementCount > 0) return;
+      for (const ex of examples || []) {
         const b = document.createElement("button");
+        b.type = "button";
         b.className = "example-btn";
+        b.disabled = !engineReady;
         b.innerHTML = `<span>${esc(ex.label)}</span><span class="tag">${esc(ex.tag)}</span>`;
         b.onclick = () => {
+          closeDrawer();
           el("prompt-input").value = ex.question;
           sendPrompt();
         };
@@ -728,9 +1423,49 @@ CHAT_HTML = r"""<!doctype html>
       }
     }
 
-    function updateCardCount(n) {
-      el("pill-cards").innerHTML = `<strong>${n}</strong> cards in KV-Bank`;
-      el("kb-count-label").textContent = `${n} active`;
+    async function pollStatus() {
+      try {
+        const st = await fetchJSON("/api/status");
+        el("pill-model").innerHTML = `<strong>${esc(st.student_id)}</strong> · L${st.routing_layer}`;
+        el("pill-hw").textContent = st.hardware;
+        renderExamples(st.examples);
+
+        const banner = el("init-banner");
+        const fill = el("init-progress-fill");
+        const wrap = el("init-progress-wrap");
+
+        if (st.state === "ready") {
+          banner.classList.remove("visible", "error");
+          updateCardCount(st.active_cards);
+          const wasReady = engineReady;
+          setInteractiveEnabled(true);
+          if (!wasReady) {
+            await loadCards(el("kb-search").value);
+          }
+          if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        } else if (st.state === "error") {
+          banner.classList.add("visible", "error");
+          wrap.style.display = "none";
+          el("init-text").textContent = st.status_message || "Engine initialization failed.";
+          setInteractiveEnabled(false);
+          if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        } else {
+          banner.classList.add("visible");
+          banner.classList.remove("error");
+          wrap.style.display = "block";
+          el("init-text").textContent = st.status_message || "Initializing model…";
+          const pct = st.state === "indexing" && st.total_cards > 0
+            ? Math.max(12, Math.round((st.indexed_cards / st.total_cards) * 100))
+            : 12;
+          fill.style.width = `${pct}%`;
+          updateCardCount(st.indexed_cards || 0);
+          setInteractiveEnabled(false);
+        }
+      } catch (err) {
+        const banner = el("init-banner");
+        banner.classList.add("visible", "error");
+        el("init-text").textContent = `Connection error: ${err.message}`;
+      }
     }
 
     async function loadCards(q = "") {
@@ -741,11 +1476,11 @@ CHAT_HTML = r"""<!doctype html>
         const div = document.createElement("div");
         div.className = "kb-item";
         div.innerHTML = `
-          <div class="kb-item-meta">
+          <div class="kb-item-info">
             <div class="kb-item-name" title="${esc(c.entity_name)}">${esc(c.entity_name)}</div>
-            <div class="kb-item-id">${esc(c.card_id)} · ${esc(c.bucket)}</div>
+            <div class="kb-item-sub">${esc(c.card_id)} · ${esc(c.bucket)}</div>
           </div>
-          <button class="btn btn-danger" title="Delete card instantly (0% retraining)">Del</button>
+          <button class="btn btn-danger-soft" type="button" title="Delete card instantly (0% retraining)">Unlearn</button>
         `;
         div.querySelector("button").onclick = () => deleteCard(c.card_id, c.entity_name);
         container.appendChild(div);
@@ -757,11 +1492,25 @@ CHAT_HTML = r"""<!doctype html>
         const res = await fetchJSON(`/api/cards/${encodeURIComponent(cardId)}`, { method: "DELETE" });
         if (res.deleted) {
           updateCardCount(res.active_cards);
-          setToast(`Deleted "${label || cardId}" instantly (hot-swap unlearning).`, false);
-          loadCards(el("kb-search").value);
+          setToast(`Unlearned "${label || cardId}" instantly (0% retraining).`, false);
+          await loadCards(el("kb-search").value);
         }
       } catch (err) {
         setToast(`Delete error: ${err.message}`, true);
+      }
+    }
+
+    async function resetKB() {
+      el("reset-kb-btn").disabled = true;
+      try {
+        const res = await fetchJSON("/api/reset", { method: "POST" });
+        updateCardCount(res.active_cards);
+        setToast(`Restored default ${res.active_cards} MedEvolve-KB cards.`, false);
+        await loadCards(el("kb-search").value);
+      } catch (err) {
+        setToast(`Reset error: ${err.message}`, true);
+      } finally {
+        el("reset-kb-btn").disabled = !engineReady;
       }
     }
 
@@ -769,11 +1518,11 @@ CHAT_HTML = r"""<!doctype html>
       const name = el("new-entity").value.trim();
       const text = el("new-text").value.trim();
       if (!name || !text) {
-        setToast("Enter both a name and clinical update text.", true);
+        setToast("Enter both a drug/protocol name and clinical update text.", true);
         return;
       }
       el("inject-btn").disabled = true;
-      setToast("Encoding KV block…", false);
+      setToast("Encoding precomputed KV block…", false);
       try {
         const res = await fetchJSON("/api/cards", {
           method: "POST",
@@ -781,63 +1530,70 @@ CHAT_HTML = r"""<!doctype html>
           body: JSON.stringify({ entity_name: name, card_text: text, bucket: "custom" }),
         });
         updateCardCount(res.active_cards);
-        setToast(`Indexed "${name}" in ${res.index_ms} ms! Ask about it now.`, false);
+        setToast(`Indexed "${name}" in ${res.index_ms} ms. Query it now!`, false);
         el("new-entity").value = "";
         el("new-text").value = "";
-        loadCards(el("kb-search").value);
+        await loadCards(el("kb-search").value);
       } catch (err) {
         setToast(`Error: ${err.message}`, true);
       } finally {
-        el("inject-btn").disabled = false;
+        el("inject-btn").disabled = !engineReady;
       }
     }
 
+    function renderBasePanel(base) {
+      return `
+        <section class="answer-panel base">
+          <div class="panel-head">
+            <div class="panel-title">
+              <span class="panel-name">Base Model · Zero-Shot</span>
+              <span class="panel-sub">Frozen Gemma-3-1B-IT (no external memory)</span>
+            </div>
+            <span class="latency-tag">${base.latency_ms} ms</span>
+          </div>
+          <div class="answer-text">${esc(base.answer)}</div>
+        </section>
+      `;
+    }
+
     function renderEvolvingPanel(ev) {
-      let routeHtml = "";
+      let traceHtml = "";
       if (ev.routed_card) {
         const rc = ev.routed_card;
         const cands = (ev.top_candidates || [])
-          .map((c, idx) => `<span class="cand-pill">#${idx+1} ${esc(c.entity_name)} (${c.score.toFixed(4)})</span>`)
+          .map((c, idx) => `<span class="cand-chip">#${idx + 1} ${esc(c.entity_name)} · ${c.score.toFixed(4)}</span>`)
           .join("");
-        routeHtml = `
-          <details class="route-box">
+        traceHtml = `
+          <details class="memory-trace">
             <summary>
-              <span>Routed Card: <strong>${esc(rc.entity_name)}</strong> (${esc(rc.card_id)})</span>
-              <span class="latency">route ${ev.routing_ms} ms · score ${rc.score.toFixed(4)}</span>
+              <span>Routed Card: ${esc(rc.entity_name)} (${esc(rc.card_id)})</span>
+              <span class="trace-meta">route ${ev.routing_ms} ms · score ${rc.score.toFixed(4)}</span>
             </summary>
-            <div class="route-card-text">${esc(rc.card_text)}</div>
-            <div class="cand-row">
-              <div style="display:flex;gap:5px;flex-wrap:wrap;">${cands}</div>
-              <button class="btn btn-danger" data-delete-card-id="${esc(rc.card_id)}" data-delete-label="${esc(rc.entity_name)}">Delete card &amp; test unlearning</button>
+            <div class="trace-card-body">${esc(rc.card_text)}</div>
+            <div class="trace-footer">
+              <div class="cand-group">${cands}</div>
+              <button class="btn btn-danger-soft" type="button" data-delete-card-id="${esc(rc.card_id)}" data-delete-label="${esc(rc.entity_name)}">Unlearn Card</button>
             </div>
           </details>
         `;
       }
       return `
-        <div class="model-card evolving">
-          <div class="model-head">
-            <div class="model-title"><span class="badge-arm6">Evolving Arm 6</span> Lossless KV-Bank (self_maxsim L20)</div>
-            <div class="latency">${ev.latency_ms} ms</div>
+        <section class="answer-panel evolving">
+          <div class="panel-head">
+            <div class="panel-title">
+              <span class="panel-name">Evolving Arm 6 · Lossless KV-Bank</span>
+              <span class="panel-sub">Self-MaxSim Layer-20 Routing (zero external retriever)</span>
+            </div>
+            <span class="latency-tag">${ev.latency_ms} ms</span>
           </div>
-          <div class="answer-body">${esc(ev.answer)}</div>
-          ${routeHtml}
-        </div>
-      `;
-    }
-
-    function renderBasePanel(base) {
-      return `
-        <div class="model-card">
-          <div class="model-head">
-            <div class="model-title"><span class="badge-base">Base Model</span> Frozen Gemma-3-1B-IT (Zero-Shot)</div>
-            <div class="latency">${base.latency_ms} ms</div>
-          </div>
-          <div class="answer-body">${esc(base.answer)}</div>
-        </div>
+          <div class="answer-text">${esc(ev.answer)}</div>
+          ${traceHtml}
+        </section>
       `;
     }
 
     async function sendPrompt() {
+      if (!engineReady) return;
       const input = el("prompt-input");
       const q = input.value.trim();
       if (!q) return;
@@ -852,10 +1608,11 @@ CHAT_HTML = r"""<!doctype html>
       const turn = document.createElement("div");
       turn.className = "turn";
       turn.innerHTML = `
-        <div class="user-msg">${esc(q)}</div>
+        <div class="user-bubble">${esc(q)}</div>
         <div class="compare-grid ${mode === "both" ? "" : "single"}">
-          <div class="model-card" style="grid-column:1/-1; color:var(--muted); display:flex; flex-direction:row; align-items:center; gap:10px;">
-            <span class="spinner"></span> Running inference on Apple Silicon…
+          <div class="loading-panel">
+            <span class="spinner"></span>
+            <span>Running frozen Gemma-3-1B inference…</span>
           </div>
         </div>
       `;
@@ -878,13 +1635,24 @@ CHAT_HTML = r"""<!doctype html>
         updateCardCount(res.active_cards);
       } catch (err) {
         const grid = turn.querySelector(".compare-grid");
-        grid.innerHTML = `<div class="model-card" style="color:#fda4af;">Error: ${esc(err.message)}</div>`;
+        grid.innerHTML = `<div class="loading-panel" style="color:var(--danger);">Error: ${esc(err.message)}</div>`;
       } finally {
-        el("send-btn").disabled = false;
+        el("send-btn").disabled = !engineReady;
         stream.scrollTop = stream.scrollHeight;
         input.focus();
       }
     }
+
+    function closeDrawer() {
+      el("memory-rail").classList.remove("open");
+      el("drawer-backdrop").classList.remove("open");
+    }
+
+    el("mobile-menu-btn").onclick = () => {
+      el("memory-rail").classList.toggle("open");
+      el("drawer-backdrop").classList.toggle("open");
+    };
+    el("drawer-backdrop").onclick = closeDrawer;
 
     el("chat-stream").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-delete-card-id]");
@@ -902,6 +1670,7 @@ CHAT_HTML = r"""<!doctype html>
     });
     el("clear-btn").onclick = () => { el("chat-stream").innerHTML = ""; };
     el("inject-btn").onclick = injectCard;
+    el("reset-kb-btn").onclick = resetKB;
     el("prefill-demo-btn").onclick = () => {
       el("new-entity").value = "CardioNova (novacardib)";
       el("new-text").value = [
@@ -913,13 +1682,12 @@ CHAT_HTML = r"""<!doctype html>
       ].join("\n");
       el("prompt-input").value = "What is the recommended dosage and mechanism of action of CardioNova?";
     };
-    el("kb-search").addEventListener("input", (e) => loadCards(e.target.value));
+    el("kb-search").addEventListener("input", (e) => {
+      if (engineReady) loadCards(e.target.value);
+    });
 
-    loadStatus()
-      .then(() => loadCards())
-      .catch((err) => {
-        el("pill-model").textContent = `Connection error: ${err.message}`;
-      });
+    pollStatus();
+    pollTimer = setInterval(pollStatus, 1200);
   </script>
 </body>
 </html>
@@ -952,7 +1720,6 @@ def make_chat_handler(engine: Any):
             return json.loads(raw.decode("utf-8"))
 
         def log_message(self, fmt: str, *args: Any) -> None:
-            # Keep terminal output concise
             pass
 
         def do_GET(self) -> None:
@@ -995,9 +1762,15 @@ def make_chat_handler(engine: Any):
                     )
                     self._send_json(res, status=HTTPStatus.CREATED)
                     return
+                if parsed.path == "/api/reset":
+                    res = engine.reset_kb()
+                    self._send_json(res)
+                    return
                 self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            except RuntimeError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.SERVICE_UNAVAILABLE)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
@@ -1005,8 +1778,11 @@ def make_chat_handler(engine: Any):
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path.startswith("/api/cards/"):
                 card_id = urllib.parse.unquote(parsed.path[len("/api/cards/") :])
-                res = engine.delete_card(card_id)
-                self._send_json(res)
+                try:
+                    res = engine.delete_card(card_id)
+                    self._send_json(res)
+                except RuntimeError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.SERVICE_UNAVAILABLE)
                 return
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
@@ -1022,6 +1798,7 @@ def run_chat_server(
     fda_json: str | Path = DEFAULT_FDA_JSON,
     device_pref: str = "auto",
     open_browser: bool = True,
+    async_init: bool = True,
     hf_token: Optional[str] = None,
 ) -> None:
     engine = EvolvingChatEngine(
@@ -1030,11 +1807,12 @@ def run_chat_server(
         fda_json=fda_json,
         device_pref=device_pref,
         hf_token=hf_token,
+        async_init=async_init,
     )
     server = ThreadingHTTPServer((host, port), make_chat_handler(engine))
-    url = f"http://{host}:{port}"
-    print(f"\n[Chat] Side-by-Side Playground running at {url}")
-    print("[Chat] Press Ctrl+C to stop.\n")
+    url = f"http://{'127.0.0.1' if host == '0.0.0.0' else host}:{port}"
+    print(f"\n[Chat] Plato-KBLaM Workbench listening at {url} (bind={host}:{port})", flush=True)
+    print("[Chat] Press Ctrl+C to stop.\n", flush=True)
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
@@ -1046,16 +1824,24 @@ def run_chat_server(
 
 
 def main() -> None:
+    in_space = bool(os.environ.get("SPACE_ID"))
+    default_host = "0.0.0.0" if in_space else "127.0.0.1"
+    default_port = int(os.environ.get("PORT", "7860"))
+    default_model = os.environ.get("PLATO_MODEL_ID", DEFAULT_STUDENT_ID)
+    default_layer = int(os.environ.get("PLATO_ROUTING_LAYER", "20"))
+    default_device = os.environ.get("PLATO_DEVICE", "auto")
+
     p = argparse.ArgumentParser(
-        description="Launch local side-by-side chat UI comparing Base Gemma-3-1B vs. Evolving Arm 6 KV-Bank."
+        description="Launch Plato-KBLaM side-by-side chat UI (MacBook Pro MPS / CUDA / HF Spaces)."
     )
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=7860)
-    p.add_argument("--student-id", default=DEFAULT_STUDENT_ID)
-    p.add_argument("--routing-layer", type=int, default=20)
+    p.add_argument("--host", default=default_host)
+    p.add_argument("--port", type=int, default=default_port)
+    p.add_argument("--student-id", default=default_model)
+    p.add_argument("--routing-layer", type=int, default=default_layer)
     p.add_argument("--fda-json", default=str(DEFAULT_FDA_JSON))
-    p.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
-    p.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab on startup.")
+    p.add_argument("--device", default=default_device, choices=["auto", "cuda", "mps", "cpu"])
+    p.add_argument("--no-browser", action="store_true", default=in_space)
+    p.add_argument("--sync-init", action="store_true", help="Wait for model/KV indexing before binding HTTP port.")
     args = p.parse_args()
     run_chat_server(
         host=args.host,
@@ -1065,6 +1851,7 @@ def main() -> None:
         fda_json=args.fda_json,
         device_pref=args.device,
         open_browser=not args.no_browser,
+        async_init=not args.sync_init,
     )
 
 
