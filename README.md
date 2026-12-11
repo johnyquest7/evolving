@@ -1,5 +1,7 @@
 # Plato-KBLaM (`evolving`): Self-Routed Lossless Evolving Memory for Small Local LLMs
 
+[![Live Demo on Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Live%20Demo%20Space-147267?style=for-the-badge)](https://huggingface.co/spaces/Johnyquest7/plato-kblam-medevolve)
+
 An open, reproducible research framework and interactive local playground demonstrating how a **frozen 1B local LLM** (`google/gemma-3-1b-it`, `meta-llama/Llama-3.2-1B-Instruct`) can absorb strictly post-cutoff **2025–2026 FDA novel drug approvals** in **~40 ms per card**, delete outdated hospital protocols with **instant O(1) unlearning**, search **5,000 clinical records in 3.96 ms with zero external retriever**, and run **2.27× faster** than Hybrid RAG — with **0.0% catastrophic forgetting**.
 
 Combines ideas from Microsoft Research’s [**KBLaM**](https://arxiv.org/abs/2410.10450) (Rectangular Attention / precomputed KV memory), Stanford Hazy Research’s [**Plato’s Key**](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key) (closed-form Orthogonal Procrustes alignment), and [**ColBERT**](https://arxiv.org/abs/2004.12832) (token-level MaxSim late interaction), building on [`johnyquest7/plato_new`](https://github.com/johnyquest7/plato_new) and [`johnyquest7/KBLaM_mixed_precision`](https://github.com/johnyquest7/KBLaM_mixed_precision).
